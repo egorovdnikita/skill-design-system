@@ -1,4 +1,4 @@
 interface:
-  display_name: "Дизайн-система в Figma"
+  display_name: "Design System"
   short_description: "Создание и восстановление библиотек по экранам продукта"
   default_prompt: "Используй $skill-design-system для анализа макетов и сборки дизайн-системы с сохранением визуального языка продукта."
