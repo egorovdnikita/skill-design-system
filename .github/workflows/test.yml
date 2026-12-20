@@ -1,0 +1,27 @@
+name: Проверка дизайн-системы
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/*.test.mjs
+      - name: Проверить повторную установку
+        run: |
+          set -eu
+          export HOME="$(mktemp -d)"
+          bash scripts/install-local.sh
+          bash scripts/install-local.sh
+          test "$PWD" -ef "$HOME/.agents/skills/skill-design-system"
