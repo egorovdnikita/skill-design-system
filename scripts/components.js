@@ -6,7 +6,13 @@ function check(value, code) {if (!value) throw Object.assign(Error(code), {ds:co
 const text = v => typeof v === 'string' && v === v.trim() && v.length > 0 && v.length <= 512
 const fields = {TEXT:'characters', BOOLEAN:'visible', INSTANCE_SWAP:'mainComponent'}
 const normalized = v => v.trim().toLowerCase()
-const same = (a,b) => JSON.stringify(a) === JSON.stringify(b)
+function canonical(value) {
+  if (typeof value === 'symbol') return ['mixed']
+  if (Array.isArray(value)) return value.map(canonical)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]))
+}
+const same = (a,b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b))
 const master = n => n.type === 'COMPONENT_SET' || n.type === 'COMPONENT'
 const descendants = n => 'children' in n ? n.children : []
 // Метка устаревания пробы. Содержимое текстов и значения свойств остаются в Figma.
@@ -61,11 +67,31 @@ function model(node,isRoot) {
   for (const key of ('width height visible opacity fills strokes strokeWeight effects layoutGrids fillStyleId '+
     'strokeStyleId effectStyleId gridStyleId boundVariables layoutMode paddingLeft paddingRight paddingTop '+
     'paddingBottom itemSpacing cornerRadius topLeftRadius topRightRadius bottomLeftRadius bottomRightRadius '+
-    'resolvedVariableModes characters fontName fontSize letterSpacing lineHeight textStyleId').split(' ')) {
+    'resolvedVariableModes explicitVariableModes characters fontName fontSize fontWeight letterSpacing lineHeight '+
+    'textStyleId textAutoResize textCase textDecoration textAlignHorizontal textAlignVertical paragraphSpacing '+
+    'paragraphIndent layoutSizingHorizontal layoutSizingVertical layoutAlign layoutGrow layoutPositioning '+
+    'minWidth minHeight maxWidth maxHeight constraints layoutWrap primaryAxisAlignItems counterAxisAlignItems '+
+    'primaryAxisSizingMode counterAxisSizingMode counterAxisSpacing clipsContent blendMode rotation isMask '+
+    'strokeAlign strokeTopWeight strokeBottomWeight strokeLeftWeight strokeRightWeight cornerSmoothing '+
+    'strokeCap strokeJoin dashPattern vectorPaths reactions').split(' ')) {
     if (key in node) row[key] = node[key] === figma.mixed ? 'mixed' : node[key]
   }
-  if (!isRoot) Object.assign(row,{type:node.type,x:node.x,y:node.y})
+  if (!isRoot) Object.assign(row,{type:node.type,name:node.name,x:node.x,y:node.y})
+  row.childrenCount = descendants(node).length
+  if (node.type === 'TEXT' && node.characters.length) row.runs = node.getStyledTextSegments(
+    ['fontName','fontSize','fontWeight','textStyleId','fillStyleId','fills','letterSpacing',
+     'lineHeight','textCase','textDecoration','hyperlink','boundVariables'])
+  if (node.type === 'INSTANCE') row.properties = node.componentProperties
   return row
+}
+async function readModel(node,isRoot) {
+  const row = model(node,isRoot)
+  if (node.type === 'INSTANCE') {
+    const main = await node.getMainComponentAsync()
+    check(main && !main.removed && main.type === 'COMPONENT' && (main.remote || main.parent),'missing-master')
+    row.master = main.id
+  }
+  return canonical(row)
 }
 async function inspect(v, page, multiple) {
   check(v && text(v.sourceId) && !sourceIds.has(v.sourceId),'duplicate-or-missing-source')
@@ -92,7 +118,7 @@ async function inspect(v, page, multiple) {
     check(++size <= 180,'split-family')
     await fonts(n)
     if (!inside && path.length) paths.set(n.id,{n,path})
-    const view = model(n,!path.length)
+    const view = await readModel(n,!path.length)
     state.push([n.id,n.name,n.parent?.id,view])
     snapshot.push(view)
     for (const [i,child] of descendants(n).entries()) await walk(child,path.concat(i),inside || n.type === 'INSTANCE')
@@ -130,41 +156,71 @@ async function inspect(v, page, multiple) {
   check(props.length === definitions.size,'property-set')
   return {frame,name,props,state,snapshot}
 }
-function verify(entries, owner, variants) {
+async function verify(entries, owner, variants) {
   const props = owner.componentPropertyDefinitions
+  check(owner.name === input.name && (owner.description || '') === (input.description || ''),'owner-mismatch')
+  check(Object.values(props).filter(p=>p.type !== 'VARIANT').length === definitions.size,'property-count')
   for (const [i,entry] of entries.entries()) {
     const component = variants[i]
     check(component && component.type === 'COMPONENT' && component.name === entry.name,'variant-mismatch')
+    await geometry(entry,component)
     for (const prop of entry.props) {
       const n = at(component,prop.path)
       const key = n.componentPropertyReferences?.[prop.field]
       const spec = definitions.get(prop.lower)
       check(n.type === prop.nodeType && key && key.split('#')[0] === spec.name &&
         props[key]?.type === spec.type,'property-mismatch')
+      check(same(props[key].defaultValue,spec.value) && !Object.keys(props[key].boundVariables || {}).length,
+        'property-default')
     }
     out.variants.push({sourceId:entry.frame.id,componentId:component.id})
   }
   out.ownerId = owner.id
 }
-function geometry(entry, component) {
-  const current = [model(component,true)]
-  function visit(parent) {
-    for (const child of descendants(parent)) {current.push(model(child,false));visit(child)}
+async function geometry(entry, component) {
+  const current = []
+  async function visit(n,root) {
+    check(current.length < entry.snapshot.length,'copy-differs')
+    current.push(await readModel(n,root))
+    for (const child of descendants(n)) await visit(child,false)
   }
-  visit(component)
+  await visit(component,true)
   check(same(entry.snapshot,current),'copy-differs')
+}
+// По одному ответу на каждую другую страницу. Не загружаем весь документ одним вызовом.
+function findOwners(page) {
+  return page.findAllWithCriteria({types:['COMPONENT','COMPONENT_SET']})
+    .filter(n=>n.parent?.type !== 'COMPONENT_SET' && normalized(n.name) === normalized(input.name))
+}
+const receipt = (id,matches) => ({pageId:id, matches, scope:stamp([id,normalized(input.name),matches])})
+function catalog(page) {
+  const others = (figma.root?.children || [page]).filter(p=>p.id !== page.id)
+  const reports = input.catalog ?? []
+  check(Array.isArray(reports) && reports.length === others.length,'catalog-incomplete')
+  for (const other of others) {
+    const report = reports.find(r=>r?.pageId === other.id)
+    check(report && Array.isArray(report.matches) && same(report,receipt(other.id,report.matches)),'catalog-incomplete')
+    check(!report.matches.length,'name-conflict')
+  }
 }
 try {
   const plan = input.variants
-  check(text(input.pageId) && text(input.name) && Array.isArray(plan) && plan.length && plan.length <= 30,'plan')
+  check(text(input.pageId) && text(input.name),'plan')
   if (input.description !== undefined) check(text(input.description),'description')
   const page = await figma.getNodeByIdAsync(input.pageId)
   check(page && page.type === 'PAGE','page')
   await figma.setCurrentPageAsync(page)
   check(!figma.skipInvisibleInstanceChildren,'incomplete-tree')
+  const matches = findOwners(page)
+  if (input.catalogOnly === true) {
+    check(!apply,'catalog-read-only')
+    out.catalog = receipt(page.id,matches.map(n=>n.id))
+    out.ok = true
+    return out
+  }
+  check(Array.isArray(plan) && plan.length && plan.length <= 30,'plan')
   const multiple = plan.length > 1
-  const matches = page.findAllWithCriteria({types:['COMPONENT','COMPONENT_SET']})
-    .filter(n=>n.parent?.type !== 'COMPONENT_SET' && normalized(n.name) === normalized(input.name))
+  if (input.existingId === undefined) catalog(page)
   if (input.existingId !== undefined) {
     check(matches.length === 1 && matches[0].id === input.existingId &&
       matches[0].type === (multiple?'COMPONENT_SET':'COMPONENT'),'existing-mismatch')
@@ -175,14 +231,16 @@ try {
     const owner = matches[0]
     const variants = multiple ? owner.children : [owner]
     check(variants.length === plan.length,'variant-count')
-    verify(entries,owner,variants)
+    await verify(entries,owner,variants)
     out.unchanged = true
   } else {
-    out.stamp = stamp([input.pageId,input.name,input.description,plan,entries.map(e=>e.state)])
+    out.stamp = stamp([input.pageId,input.name,input.description,input.catalog,plan,entries.map(e=>e.state)])
     out.ready = true
     if (!apply) {out.ok=true;return out}
     check(text(input.checkpoint),'checkpoint')
     check(input.stamp === out.stamp,'stale-plan')
+    catalog(page)
+    check(!findOwners(page).length,'name-conflict')
     const bounds = page.children.map(n=>n.absoluteRenderBounds || n.absoluteBoundingBox || n)
     const x = Math.ceil(bounds.reduce((right,b)=>Math.max(right,b.x + b.width),0)) + 160
     const y = Math.floor(bounds.reduce((top,b)=>Math.min(top,b.y),0))
@@ -231,8 +289,7 @@ try {
         n.componentPropertyReferences = {...n.componentPropertyReferences,[link.field]:key}
       }
     }
-    verify(entries,owner,variants)
-    for (const [i,entry] of entries.entries()) geometry(entry,variants[i])
+    await verify(entries,owner,variants)
     out.ready = false
   }
   out.ok = true

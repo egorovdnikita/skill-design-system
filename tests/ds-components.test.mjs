@@ -133,6 +133,7 @@ test('Неподходящая иерархия, недоступный шриф
   const instance=frame.children[1].children[0];
   instance.getMainComponentAsync=async()=>null;
   assert.equal((await apply()).errors[0].code,'missing-master');
+  instance.getMainComponentAsync=async()=>({id:'glyph',type:'COMPONENT',parent:page});
   input.variants[0].properties[0].nodeId='wrong';
   assert.equal((await apply()).errors[0].code,'property-target');
   frame.parent={type:'INSTANCE',parent:page};
@@ -165,3 +166,51 @@ test('Сбой API и изменение геометрии убирают то�
   assert.doesNotMatch(JSON.stringify(failed),/частным/);
   assert.deepEqual(page.children,[original]);
 });
+
+test('Изменённый вручную мастер сохраняется, повтор не сообщает unchanged', async()=>{
+  for (const [change,expected] of [
+    [m=>m.width=190,'copy-differs'],
+    [m=>m.children[0].characters='Другое','copy-differs'],
+    [m=>m.children[0].textStyleId='S:1','copy-differs'],
+    [m=>m.layoutSizingHorizontal='HUG','copy-differs'],
+    [m=>m.explicitVariableModes={ theme:'light' },'copy-differs'],
+    [m=>m.componentPropertyDefinitions['Label#'+m.id].defaultValue='Другое','property-default'],
+    [m=>m.description='Другое','owner-mismatch'],
+    [m=>m.children[1].children[0].getMainComponentAsync=async()=>({id:'other',type:'COMPONENT',remote:true}),'copy-differs']
+  ]) {
+    const {run,apply,page}=setup()
+    const {ownerId}=await apply()
+    change(page.children[1])
+    const result=await run({existingId:ownerId})
+    assert.equal(result.unchanged,false)
+    assert.equal(result.errors[0].code,expected)
+    assert.equal(page.children.length,2)
+    assert.deepEqual(result.createdNodeIds,[])
+    assert.doesNotMatch(JSON.stringify(result),/Другое/)
+  }
+})
+test('Переход в Hug между пробой и созданием требует новой пробы',async()=>{
+  const {run,page}=setup()
+  const dry=await run()
+  page.children[0].layoutSizingHorizontal='HUG'
+  const result=await run({apply:true,stamp:dry.stamp,checkpoint:'v'})
+  assert.equal(result.errors[0].code,'stale-plan')
+  assert.equal(page.children.length,1)
+})
+test('До создания нужно проверить имя на остальных страницах, включая скрытые мастера',async()=>{
+  const {figma,page,run}=setup()
+  const other={id:'other',type:'PAGE',children:[],findAllWithCriteria:page.findAllWithCriteria}
+  figma.root={children:[other,page]}
+  figma.setCurrentPageAsync=async()=>{}
+  figma.getNodeByIdAsync=async id=>[page,other,...page.children].find(n=>n.id===id)
+  const read=async()=> (await run({pageId:other.id,catalogOnly:true})).catalog
+  assert.equal((await run()).errors[0].code,'catalog-incomplete')
+  const proof=await read()
+  assert.equal((await run({catalog:[proof]})).ready,true)
+  assert.equal((await run({name:'Other',catalog:[proof]})).errors[0].code,'catalog-incomplete')
+  other.children.push({id:'duplicate',type:'COMPONENT',name:' action ',visible:false,parent:other})
+  const conflict=await read()
+  assert.deepEqual(conflict.matches,['duplicate'])
+  assert.equal((await run({catalog:[conflict]})).errors[0].code,'name-conflict')
+  assert.equal(page.children.length,1)
+})
