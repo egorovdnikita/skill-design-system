@@ -2,11 +2,11 @@
 // прототипа и байты PNG не выходят за пределы текущего вызова Figma.
 const { pageId, rootIds, before } = input
 const out = {
-  version: 2, pageId, ok: false, complete: false, roots: [], changes: [], structureChanged: [],
+  version: 3, pageId, ok: false, complete: false, roots: [], changes: [], structureChanged: [],
   linksChanged: [], unverified: [], errors: []
 }
 const validId = value => typeof value === 'string' && value.length > 0 && value.length < 220
-const fields = ['geometry', 'sizing', 'text', 'visibility', 'appearance', 'prototype', 'png']
+const fields = ['geometry', 'sizing', 'text', 'visibility', 'appearance', 'prototype', 'modes', 'png']
 if (!validId(pageId) || !Array.isArray(rootIds) || rootIds.length < 1 || rootIds.length > 12 ||
     !rootIds.every(validId) || new Set(rootIds).size !== rootIds.length) {
   out.errors.push({ code: 'invalid-scope' })
@@ -61,24 +61,34 @@ const textAppearance = ['fontName', 'fontSize', 'fontWeight', 'letterSpacing', '
   'textDecoration', 'fills']
 const textFields = [...textAppearance, 'hyperlink', 'textStyleId', 'fillStyleId', 'boundVariables']
 const styles = ['textStyleId', 'fillStyleId', 'strokeStyleId', 'effectStyleId', 'gridStyleId']
-const styleCache = new Map(), varCache = new Map(), nodeCache = new Map()
+const collectionCache = new Map(), styleCache = new Map(), varCache = new Map(), nodeCache = new Map()
 async function lookup(cache, key, fn) {
   if (!cache.has(key)) cache.set(key, await fn(key))
   return cache.get(key)
 }
-function refs(v, aliases, destinations) {
-  if (!v || typeof v !== 'object') return
-  if (v.type === 'VARIABLE_ALIAS' && v.id) aliases.add(v.id)
-  if (v.destinationId) destinations.add(v.destinationId)
-  if (v.type === 'NODE' && v.value && typeof v.value === 'string') destinations.add(v.value)
-  for (const child of Object.values(v)) refs(child, aliases, destinations)
+// Сохраняем адрес каждой ссылки. Набор ID годится только для кеша чтения.
+function refs(value, key, ctx) {
+  if (!value || typeof value !== 'object') return
+  if (value.type === 'VARIABLE_ALIAS' || value.type === 'SET_VARIABLE') {
+    const target = value.type === 'VARIABLE_ALIAS' ? value.id : value.variableId
+    ctx.links.push([key, value.type, target])
+    if (validId(target)) ctx.aliases.add(target)
+    else ctx.broken++
+  }
+  if (value.type === 'SET_VARIABLE_MODE') {
+    ctx.modes.push([value.variableCollectionId, value.variableModeId])
+    ctx.links.push([key, value.type, value.variableCollectionId, value.variableModeId])
+  }
+  if (value.destinationId) ctx.destinations.add(value.destinationId)
+  if (value.type === 'NODE' && validId(value.value)) ctx.destinations.add(value.value)
+  for (const field of Object.keys(value).sort()) refs(value[field], key.concat(field), ctx)
 }
 function note(id, reason) {
   if (!out.unverified.some(r => r.id === id && r.reason === reason)) out.unverified.push({ id, reason })
 }
 async function snapshot(root) {
   const id = root.id
-  const rows = { geometry: [], sizing: [], text: [], visibility: [], appearance: [], prototype: [], structure: [], links: [] }
+  const rows = { geometry: [], sizing: [], text: [], visibility: [], appearance: [], prototype: [], modes: [], structure: [], links: [] }
   const ids = new Set()
   let broken = 0
   async function walk(n, path) {
@@ -90,11 +100,20 @@ async function snapshot(root) {
     rows.visibility.push([path, pick(n, ['visible', 'opacity', 'clipsContent', 'isMask', 'blendMode'])])
     const reactions = 'reactions' in n ? n.reactions : []
     if (reactions?.length) rows.prototype.push([path, reactions])
-    const stylesUsed = new Set(pick(n, styles).filter(validId))
-    const aliases = new Set(), destinations = new Set()
-    refs(n.boundVariables, aliases, destinations)
-    refs(reactions, aliases, destinations)
-    for (const paints of pick(n, ['fills', 'strokes', 'effects', 'layoutGrids'])) refs(paints, aliases, destinations)
+    const stylesUsed = new Set()
+    const ctx = { aliases: new Set(), destinations: new Set(), modes: [], links: [], broken: 0 }
+    function collect(source, prefix, keys) {
+      for (const field of keys) {
+        const value = source[field]
+        if (styles.includes(field) && validId(value)) {
+          stylesUsed.add(value)
+          ctx.links.push([prefix.concat(field), value])
+        } else refs(value, prefix.concat(field), ctx)
+      }
+    }
+    rows.modes.push([path, n.explicitVariableModes || {}, n.resolvedVariableModes || {}])
+    collect(n, [], [...styles, 'boundVariables', 'reactions', 'fills', 'strokes', 'effects', 'layoutGrids'])
+    if (n.type === 'INSTANCE') collect(n, [], ['componentProperties'])
     // В PNG корня нет скрытых состояний. Сравниваем графику каждого слоя
     // по значениям, оставляя ID стилей и переменных в отдельном отчёте.
     const visual = pick(n, appearance)
@@ -103,11 +122,7 @@ async function snapshot(root) {
       const runs = n.characters.length ? n.getStyledTextSegments(textFields) : []
       const segments = []
       for (const run of runs) {
-        if (validId(run.textStyleId)) stylesUsed.add(run.textStyleId)
-        if (validId(run.fillStyleId)) stylesUsed.add(run.fillStyleId)
-        refs(run.hyperlink, aliases, destinations)
-        refs(run.boundVariables, aliases, destinations)
-        refs(run.fills, aliases, destinations)
+        collect(run, ['range', run.start, run.end], ['textStyleId', 'fillStyleId', 'hyperlink', 'boundVariables', 'fills'])
         const style = hash(textAppearance.map(k => k in run ? run[k] : n[k]), true)
         const last = segments[segments.length - 1]
         if (last && last[1] === style) last[0] = run.end
@@ -124,23 +139,40 @@ async function snapshot(root) {
     let master = null
     if (n.type === 'INSTANCE') {
       if (figma.skipInvisibleInstanceChildren) note(id, 'hidden-children')
-      master = (await n.getMainComponentAsync())?.id || null
-      if (!master) broken++
+      try {
+        const component = await n.getMainComponentAsync()
+        master = component?.id || null
+        if (!master || component.removed) broken++
+        else if (!component.remote && !component.parent) note(n.id, 'unknown-master')
+      } catch { note(n.id, 'master-unavailable') }
     }
     for (const key of stylesUsed) {
-      const style = await lookup(styleCache, key, k => figma.getStyleByIdAsync(k))
-      if (!style) broken++
-      else refs(style.boundVariables, aliases, destinations)
+      try {
+        const style = await lookup(styleCache, key, k => figma.getStyleByIdAsync(k))
+        if (!style || style.removed) broken++
+        else collect(style, ['style', key], ['boundVariables', 'paints', 'effects', 'layoutGrids'])
+      } catch { note(n.id, 'style-unavailable') }
     }
-    for (const key of aliases) {
-      const token = await lookup(varCache, key, k => figma.variables.getVariableByIdAsync(k))
-      if (!token || token.resolveForConsumer(n)?.value == null) broken++
+    broken += ctx.broken
+    for (const key of ctx.aliases) {
+      try {
+        const token = await lookup(varCache, key, k => figma.variables.getVariableByIdAsync(k))
+        if (!token || token.resolveForConsumer(n)?.value == null) broken++
+      } catch { note(n.id, 'variable-unavailable') }
     }
-    for (const key of destinations) {
-      if (!await lookup(nodeCache, key, k => figma.getNodeByIdAsync(k))) broken++
+    for (const [collection, mode] of ctx.modes) {
+      if (!validId(collection) || !validId(mode)) { broken++; continue }
+      try {
+        const group = await lookup(collectionCache, collection, k => figma.variables.getVariableCollectionByIdAsync(k))
+        if (!group || !group.modes.some(m => m.modeId === mode)) broken++
+      } catch { note(n.id, 'mode-unavailable') }
     }
-    if (master || aliases.size || stylesUsed.size) rows.links.push(
-      [path, master, [...stylesUsed].sort(), [...aliases].sort(), n.boundVariables])
+    for (const key of ctx.destinations) {
+      try {
+        if (!await lookup(nodeCache, key, k => figma.getNodeByIdAsync(k))) broken++
+      } catch { note(n.id, 'target-unavailable') }
+    }
+    if (master || ctx.links.length) rows.links.push([path, master, ctx.links])
     if ('children' in n) {
       let i = 0
       for (const child of n.children) await walk(child, path + '/' + i++)
@@ -184,5 +216,5 @@ for (const id of rootIds) {
   } catch (error) { note(id, error.message === 'split' ? 'split-screen' : 'unavailable') }
 }
 out.complete = !out.unverified.length && out.roots.length === rootIds.length
-out.ok = out.complete && !out.errors.length && !out.changes.length
+out.ok = out.complete && !out.errors.length && !out.changes.length && !out.linksChanged.length && !out.structureChanged.length
 return out

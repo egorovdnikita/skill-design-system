@@ -44,11 +44,11 @@ test('Привязка и замена фрейма экземпляром от�
   const { verify, root, text } = scene()
   const baseline = await verify()
   root.type = 'INSTANCE'
-  root.getMainComponentAsync = async () => ({ id: '1:9' })
+  root.getMainComponentAsync = async () => ({ id: '1:9', remote: true })
   text.id = 'I1:2;1:3'
   root.boundVariables = { paddingLeft: { type: 'VARIABLE_ALIAS', id: 'v' } }
   const result = await verify(baseline)
-  assert.equal(result.ok, true)
+  assert.equal(result.ok, false)
   assert.deepEqual(result.changes, [])
   assert.deepEqual(result.structureChanged, [root.id])
   assert.deepEqual(result.linksChanged, [root.id])
@@ -62,7 +62,7 @@ test('Скрытый вариант при том же PNG сохраняет ц
   const baseline = await verify()
   hidden.fills = [{ ...blue, boundVariables: { color: { type: 'VARIABLE_ALIAS', id: 'v' } } }]
   const linked = await verify(baseline)
-  assert.equal(linked.ok, true)
+  assert.equal(linked.ok, false)
   assert.deepEqual(linked.linksChanged, [root.id])
   hidden.fills[0].color = { r: 1, g: 0, b: 0 }
   const changed = await verify(linked)
@@ -84,7 +84,7 @@ test('При смене привязки границы сегментов мо�
   const baseline = await verify()
   segments = [run]
   const merged = await verify(baseline)
-  assert.equal(merged.ok, true)
+  assert.equal(merged.ok, false)
   assert.deepEqual(merged.linksChanged, [text.parent.id])
   segments = [{ ...run, fontSize: 18 }]
   assert.deepEqual((await verify(merged)).changes[0].fields, ['appearance'])
@@ -137,7 +137,7 @@ test('Сверка не теряет неизвестные ссылки и пр
   const { verify, root, figma } = scene()
   figma.skipInvisibleInstanceChildren = true
   root.type = 'INSTANCE'
-  root.getMainComponentAsync = async () => ({ id: '1:9' })
+  root.getMainComponentAsync = async () => ({ id: '1:9', remote: true })
   assert.equal((await verify()).unverified[0].reason, 'hidden-children')
   figma.getStyleByIdAsync = async () => { throw new Error('no access') }
   assert.equal((await verify()).complete, false)
@@ -152,4 +152,64 @@ test('Несколько экранов одной страницы провер
   const result = await verify(before, ids)
   assert.deepEqual(result.changes, [{ id: other.id, fields: ['geometry'] }])
   assert.equal((await verify(undefined, [root.id, root.id])).errors[0].code, 'invalid-scope')
+})
+
+test('Снятие общего стиля только с обводки блокирует приёмку', async () => {
+  const { verify, root } = scene()
+  root.strokeStyleId = root.fillStyleId = 'S:7'
+  const before = await verify()
+  root.strokeStyleId = ''
+  const result = await verify(before)
+  assert.equal(result.ok, false)
+  assert.deepEqual(result.linksChanged, [root.id])
+  assert.deepEqual(result.changes, [])
+})
+test('Ссылка привязана к индексу краски и диапазону текста', async () => {
+  const { verify, text, root } = scene()
+  const boundVariables = { color: { type: 'VARIABLE_ALIAS', id: 'v' } }
+  root.fills = [{ boundVariables }, {}]
+  let end = 3
+  text.getStyledTextSegments = () => [{ start: 0, end, boundVariables }, { start: end, end: 11 }]
+  const before = await verify()
+  root.fills.reverse()
+  assert.deepEqual((await verify(before)).linksChanged, [root.id])
+  root.fills.reverse()
+  end++
+  assert.deepEqual((await verify(before)).linksChanged, [root.id])
+})
+test('Закреплённая тема и вычисленный режим проверяются независимо', async () => {
+  const { verify, text } = scene()
+  text.explicitVariableModes = { c: 'light' }
+  text.resolvedVariableModes = { c: 'light' }
+  const before = await verify()
+  text.explicitVariableModes = {}
+  const changed = await verify(before)
+  assert.equal(changed.ok, false)
+  assert.deepEqual(changed.changes[0].fields, ['modes'])
+  text.explicitVariableModes = { c: 'light' }
+  text.resolvedVariableModes = { c: 'light', brand: 'other' }
+  assert.deepEqual((await verify(before)).changes[0].fields, ['modes'])
+})
+test('Локальный мастер без родителя требует сверки, удалённый учитывается как потеря', async () => {
+  const { verify, root } = scene()
+  root.type = 'INSTANCE'
+  root.getMainComponentAsync = async () => ({ id: 'x', remote: false, parent: null })
+  const result = await verify()
+  assert.equal(result.complete, false)
+  assert.equal(result.unverified[0].reason, 'unknown-master')
+  root.getMainComponentAsync = async () => ({ id: 'x', removed: true })
+  assert.equal((await verify()).roots[0].broken, 1)
+})
+test('Вложенные SET_VARIABLE и SET_VARIABLE_MODE проверяют цели, доступ и режим', async () => {
+  const { verify, text, figma } = scene()
+  const actions = [{ type: 'SET_VARIABLE', variableId: 'gone' },
+    { type: 'SET_VARIABLE_MODE', variableCollectionId: 'c', variableModeId: 'other' }]
+  text.reactions = [{ actions: [{ type: 'CONDITIONAL', conditionalBlocks: [{ actions }] }] }]
+  figma.variables.getVariableCollectionByIdAsync = async () => ({ modes: [{ modeId: 'dark' }] })
+  assert.equal((await verify()).roots[0].broken, 2)
+  actions[0].variableId = 'v'
+  actions[1].variableModeId = 'dark'
+  assert.equal((await verify()).ok, true)
+  figma.variables.getVariableCollectionByIdAsync = async () => { throw Error('access') }
+  assert.equal((await verify()).unverified[0].reason, 'mode-unavailable')
 })
