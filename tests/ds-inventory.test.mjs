@@ -149,3 +149,119 @@ test('Большие детали восстанавливаются из час
   } while (cursor!==null);
   assert.deepEqual(JSON.parse(parts.join('')),JSON.parse(JSON.stringify((await detail(figma,node.id)).items[0])));
 });
+
+test('Действия, условные ветви, выражения и переходы проверяют ID без значений и URL',async()=>{
+  const action={type:'SET_VARIABLE_MODE',variableCollectionId:'theme',variableModeId:'night'};
+  const node={id:'i',type:'FRAME',explicitVariableModes:{theme:'night'},resolvedVariableModes:{theme:'day'},
+    reactions:[{action,actions:[
+      {type:'SET_VARIABLE',variableId:'dead',variableValue:{type:'STRING',value:'private'}},
+      {type:'CONDITIONAL',conditionalBlocks:[{
+        condition:{type:'EXPRESSION',value:{expressionArguments:[{type:'VARIABLE_ALIAS',value:alias('flag')}]}},
+        actions:[action,{...action,variableModeId:'unknown'},{...action,variableCollectionId:'old'},
+          {...action,variableCollectionId:'denied'},{...action,variableModeId:null},
+          {type:'SET_VARIABLE',variableId:null},{type:'NODE',destinationId:'gone'},
+          {type:'URL',url:'https://example.com/private'}]
+      }]}]},{action:{type:'SET_VARIABLE',variableId:'flag',variableValue:{value:alias('flag')}}}]};
+  const figma=withPage([node]);
+  let reads=0;
+  figma.variables={
+    async getVariableByIdAsync(id){
+      if (id==='dead') return null;
+      reads++;
+      return {id,variableCollectionId:'theme',resolveForConsumer(){return {value:'private'}}};
+    },
+    async getVariableCollectionByIdAsync(id){
+      if (id==='denied') throw Error('private');
+      if (id==='old') return null;
+      return {id,modes:[{modeId:'day'},{modeId:'night'}]};
+    }
+  };
+  const result=(await detail(figma,'i')).items[0];
+  assert.equal(reads,1);
+  assert.doesNotMatch(JSON.stringify(result),/private|example\.com/);
+  const links=result.bindings.filter(b=>b.field.startsWith('reactions.'));
+  assert.deepEqual(links.map(b=>[b.id,b.status]),[
+    ['dead','missing'],['flag','ok'],['theme','ok'],['theme','missing-mode'],['old','missing'],
+    ['denied','unavailable'],['theme','missing-mode'],[null,'missing'],['gone','missing'],
+    ['flag','ok'],['flag','ok']
+  ]);
+  assert.equal(links[2].mode,'night');
+  assert.equal(result.bindings.find(b=>b.field==='explicitVariableModes').mode,'night');
+  assert.equal(result.bindings.find(b=>b.field==='resolvedVariableModes').mode,'day');
+  Object.defineProperty(node,'reactions',{get(){throw Error('private')}});
+  assert.equal((await detail(figma,'i')).items[0].reactionsUnavailable,true);
+});
+
+test('Чтение пакета проверяет корень, сохраняет ошибки по ID и не подменяет мастера в кеше',async()=>{
+  const big={id:'big',type:'COMPONENT',componentPropertyDefinitions:{}};
+  for (let i=0;i<100;i++) big.componentPropertyDefinitions['Field'+i]={type:'BOOLEAN',defaultValue:true};
+  const master={id:'m',type:'COMPONENT',remote:true};
+  const instance=(id,component)=>({id,type:'INSTANCE',componentProperties:{},async getMainComponentAsync(){return component}});
+  const first=instance('a',master), second=instance('b',null), third=instance('c',{...master,id:'old',removed:true});
+  const figma=withPage([first,second,third,big]);
+  const input={kind:'details',pageId:'p',ids:['a','b','c','big','absent'],maxBytes:1024};
+  const all=[];
+  let cursor=0;
+  do {
+    const response=await read(figma,{...input,cursor});
+    assert.ok(Buffer.byteLength(JSON.stringify(response))<=input.maxBytes);
+    assert.equal(response.cursor,cursor);
+    all.push(...response.items);
+    cursor=response.next;
+  } while (cursor!==null);
+  assert.deepEqual(all.map(row=>row.id),input.ids);
+  assert.deepEqual(all.slice(0,3).map(item=>item.bindings[0].status),['ok','missing','missing']);
+  assert.equal(all[3].type,'DETAIL_REQUIRED');
+  assert.equal(all[4].type,'UNAVAILABLE');
+  const scoped=await read(figma,{...input,rootId:'a',ids:['b']});
+  assert.equal(scoped.items[0].type,'UNAVAILABLE');
+  await assert.rejects(read(figma,{...input,ids:['a','a']}));
+  await assert.rejects(read(figma,{...input,ids:[]}));
+});
+
+test('Одинаковый кегль с разными токенами остаётся двумя диапазонами',async()=>{
+  const node={id:'n',type:'TEXT',fontSize:16,boundVariables:{fontSize:[alias('a'),alias('b')]},
+    getStyledTextSegments(){return ['a','b'].map((id,start)=>({start,end:start+1,fontSize:16,fills:[],
+      characters:'private',boundVariables:{fontSize:alias(id)}}))}};
+  const figma=withPage([node]);
+  figma.variables={
+    async getVariableByIdAsync(id){return {id,variableCollectionId:'k',resolveForConsumer:()=>({value:16})}},
+    async getVariableCollectionByIdAsync(id){return {id,defaultModeId:'light',modes:[{modeId:'light'}]}}
+  };
+  const result=(await detail(figma,'n')).items[0];
+  assert.deepEqual(result.bindings.map(b=>[b.field,b.id,b.mode]),[
+    ['segments.0.fontSize','a','light'],['segments.1.fontSize','b','light']
+  ]);
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+});
+
+test('1000 слоёв читаются пакетами с ограничением 12 000 байт без повторного обхода для деталей',async t=>{
+  const nodes=Array.from({length:1000},(_,i)=>({id:'1:'+i,type:'RECTANGLE'}));
+  const figma=withPage(nodes);
+  let walks=0;
+  figma.root.children[0].findAll=()=>{walks++;return nodes};
+  const results=[];
+  for (const kind of ['nodes','details']) {
+    const ids=nodes.map(n=>n.id);
+    let cursor=0;
+    const rows=[];
+    let count=0,largest=0;
+    do {
+      const response=await read(figma,{kind,pageId:'p',ids,cursor});
+      largest=Math.max(largest,Buffer.byteLength(JSON.stringify(response)));
+      assert.ok(largest<=12000);
+      assert.equal(response.cursor,cursor);
+      assert.ok(response.next===null || response.next>cursor);
+      cursor=response.next;
+      rows.push(...response.items);
+      count++;
+    } while (cursor!==null);
+    assert.deepEqual(rows.map(row=>row.id),ids);
+    assert.ok(rows.every(row=>row.type==='RECTANGLE'));
+    if (kind==='details') assert.ok(rows.every(row=>Array.isArray(row.bindings)));
+    results.push({kind,count,largest});
+  }
+  assert.equal(walks,results[0].count);
+  assert.ok(walks<17 && results[1].count<50);
+  t.diagnostic(JSON.stringify(results));
+});

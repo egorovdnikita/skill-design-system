@@ -1,60 +1,146 @@
 // Читает через stdin массив ответов inventory.js из одного файла. Не отправляет данные в сеть.
 import { readFileSync } from 'node:fs'
 
-const sections = ['warnings','issues','cycles','external','matches','consumers']
+const sections = ['warnings','issues','cycles','external','matches','consumers','scopes','exclusions']
 const options = {section:'all', cursor:0, limit:40}
 const fail = () => {throw Error('invalid')}
-function report(input) {
+const sources = {pages:'page',nodes:'node',components:'node',styles:'style',collections:'collection',variables:'variable'}
+const validId = id => typeof id === 'string' && id.length > 0
+function report(input, screenIds, summaryOnly = false) {
   if (!Array.isArray(input)) fail()
-  const docs = new Map(), expected = new Set(), pages = new Set(), scanned = new Set()
+  const docs = new Map(), expected = new Map(), pages = new Set(), scanned = new Set()
   const groups = new Map(), graph = new Map(), warnings = new Set()
   const buckets = Object.fromEntries(sections.map(s=>[s,[]]))
   const warn = code => warnings.add(code)
   const add = (section,row) => buckets[section].push({section,...row})
-  let chunk, remaining = 0
-  for (const batch of input) {
-    if (!Array.isArray(batch?.items)) fail()
-    const {kind,items,next,total} = batch
-    if (batch.invisibleInstanceChildrenSkipped) warn('invisible-children-skipped')
-    if (kind !== 'detail') {
-      if (chunk) fail()
-      if (remaining && remaining.kind !== kind) warn('incomplete-list')
-      const start = remaining && remaining.kind === kind ? remaining.next : 0
-      if (start + items.length !== (next ?? total)) warn('incomplete-list')
-      remaining = next == null ? 0 : {kind,next}
-      if (kind === 'nodes' && batch.rootId) warn('subtree-only')
-      else if (kind === 'nodes' && batch.pageId) scanned.add(batch.pageId)
-      for (const row of items) {
-        if (typeof row.id !== 'string') fail()
-        if (kind === 'pages') pages.add(row.id)
-        else expected.add(row.id)
-      }
-      continue
-    }
-    if (remaining) {warn('incomplete-list'); remaining = 0}
-    let row = items[0]
-    if (items.length !== 1 || !row || typeof row.id !== 'string') fail()
-    if (row.type === 'JSON_PART') {
-      chunk ??= {id:row.id, data:'',total}
-      if (chunk.id !== row.id || chunk.total !== total || typeof row.part !== 'string') fail()
-      chunk.data += row.part
-      if (chunk.data.length !== (next ?? total)) fail()
-      if (next != null) continue
-      row = JSON.parse(chunk.data)
-      if (row.id !== chunk.id) fail()
-      chunk = undefined
-    } else if (chunk) fail()
-    if (docs.has(row.id)) {warn('duplicate-detail'); continue}
+  const exclude = (id,code,extra={}) => add('exclusions',{id,code,...extra})
+  const lists = new Map(), chunks = new Map(), locations = new Map(), required = new Set()
+  const unavailable = new Set(), dependencies = new Set()
+  const collections = new Map(), variables = new Set(), styles = new Set()
+  let incompleteReads = 0, unknownRows = 0, allVariables = false, hasCollections = false
+  const shape = ({kind,pageId,rootId,collectionId,styleType,target,selection}) =>
+    ({kind,pageId,rootId,collectionId,styleType,target,selection})
+  function remember(row,batch) {
+    if (row.type === 'DETAIL_REQUIRED') {required.add(row.id); return}
+    if (row.type === 'UNAVAILABLE') {unavailable.add(row.id); exclude(row.id,'unavailable'); return}
+    if (docs.has(row.id)) {warn('duplicate-detail'); return}
     if (!Array.isArray(row.bindings)) warn('no-bindings-field')
     docs.set(row.id,row)
+    locations.set(row.id,shape(batch))
   }
-  if (remaining || chunk) warn('incomplete-list')
-  if (!docs.size) warn('no-detail')
-  if (!pages.size || !expected.size) warn('unverified-scope')
+  for (const batch of input) {
+    if (!Array.isArray(batch?.items)) fail()
+    const {kind,items,next,total,cursor,pageId,rootId,collectionId,styleType} = batch
+    if (!Number.isSafeInteger(total) || total < 0 ||
+        (next != null && (!Number.isSafeInteger(next) || next < 1 || next >= total)) ||
+        (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0)) ||
+        items.some(row=>!validId(row?.id))) fail()
+    if (batch.invisibleInstanceChildrenSkipped) warn('invisible-children-skipped')
+    const scope = shape(batch)
+    if (kind === 'detail') {
+      let row = items[0]
+      if (items.length !== 1) fail()
+      if (row.type === 'JSON_PART') {
+        const key = JSON.stringify([scope,row.id])
+        const data = chunks.get(key) ?? {id:row.id,raw:'',total}
+        if (data.total !== total || typeof row.part !== 'string' || !row.part ||
+            (cursor ?? data.raw.length) !== data.raw.length) fail()
+        data.raw += row.part
+        if (data.raw.length !== (next ?? total)) fail()
+        if (next !== null) {chunks.set(key,data); continue}
+        chunks.delete(key)
+        row = JSON.parse(data.raw)
+        if (row.id !== data.id) fail()
+      } else if (total !== 1 || next !== null || cursor) fail()
+      remember(row,batch)
+      continue
+    }
+    if (kind !== 'details' && !Object.hasOwn(sources,kind)) fail()
+    if ((['nodes','components'].includes(kind) && !validId(pageId)) ||
+        (kind === 'styles' && !['TEXT','PAINT','GRID','EFFECT'].includes(styleType))) fail()
+    const key = JSON.stringify(scope)
+    if (!lists.has(key)) lists.set(key,{scope,ids:new Set(),total,next:0,invalid:false})
+    const list = lists.get(key)
+    // В старых ответах cursor отсутствовал. Смещение всё равно проверяется по числу строк и next.
+    const start = cursor ?? list.next
+    if (list.next === null || list.total !== total || start !== list.next ||
+        start + items.length !== (next ?? total) || (!items.length && total)) list.invalid = true
+    list.next = next
+    if (kind === 'nodes' && rootId) warn('subtree-only')
+    for (const row of items) {
+      const {id} = row
+      if (list.ids.has(id)) {list.invalid = true; warn('duplicate-id')}
+      list.ids.add(id)
+      if (kind === 'details') {remember(row,batch); continue}
+      if (kind === 'pages') {pages.add(id); continue}
+      if (kind === 'collections') collections.set(id,row.variableCount)
+      if (row.unknown) warn('unreadable-index')
+      const prior = expected.get(id)
+      if (prior && (prior.pageId !== pageId || prior.type !== row.type || prior.target !== sources[kind] ||
+          (prior.collectionId && collectionId && prior.collectionId !== collectionId))) {
+        warn('conflicting-index')
+        list.invalid = true
+      }
+      expected.set(id,{type:row.type,pageId,collectionId:collectionId || prior?.collectionId,
+        target:sources[kind],screen:row.screenCandidate})
+    }
+  }
+  for (const {id} of chunks.values()) {
+    incompleteReads++
+    warn('incomplete-list')
+    exclude(id,'incomplete-detail')
+  }
+  for (const {scope,total,next,ids,invalid} of lists.values()) {
+    const {kind,pageId,rootId,collectionId,styleType} = scope
+    const complete = !invalid && next === null && ids.size === total
+    add('scopes',{...scope,total,received:ids.size,complete})
+    if (!complete) {
+      incompleteReads++
+      warn('incomplete-list')
+      if (!['pages','details','components'].includes(kind) && !rootId) unknownRows += Math.max(0,total-ids.size)
+      continue
+    }
+    if (kind === 'nodes' && !rootId) scanned.add(pageId)
+    if (kind === 'collections') hasCollections = true
+    if (kind === 'styles') styles.add(styleType)
+    if (kind === 'variables') {
+      if (!collectionId) allVariables = true
+      else {
+        variables.add(collectionId)
+        if (collections.get(collectionId) !== ids.size) warn('collection-count-mismatch')
+      }
+    }
+  }
+  if (!docs.size && expected.size) warn('no-detail')
+  if (!pages.size) warn('unverified-scope')
   if ([...pages].some(id=>!scanned.has(id))) warn('unscanned-pages')
-  const untested = [...expected].filter(id=>!docs.has(id)).length
-  if (untested) warn('missing-details')
-
+  if ([...scanned].some(id=>!pages.has(id))) warn('unexpected-page')
+  if (!hasCollections || styles.size !== 4 || (!allVariables && [...collections.keys()].some(id=>!variables.has(id))))
+    warn('missing-resource-lists')
+  const counts = new Map()
+  for (const [id,entry] of expected) {
+    const row = docs.get(id), where = locations.get(id)
+    if (!row) {
+      if (!unavailable.has(id)) exclude(id,'missing-detail',{pageId:entry.pageId})
+      continue
+    }
+    if ((entry.type && row.type !== entry.type) || (where.target && entry.target !== where.target) ||
+        (where.pageId && entry.pageId !== where.pageId) || (entry.collectionId && entry.collectionId !== row.collectionId))
+      exclude(id,'scope-mismatch',{pageId:entry.pageId})
+    if (entry.target === 'variable') counts.set(row.collectionId,(counts.get(row.collectionId) || 0)+1)
+  }
+  for (const [id,row] of docs) {
+    if (!expected.has(id) && !row.remote && !pages.has(id)) warn('unindexed-detail')
+  }
+  for (const [key,count] of collections) {
+    if (count !== (counts.get(key) || 0)) warn('collection-count-mismatch')
+  }
+  for (const key of counts.keys()) if (!collections.has(key)) warn('unknown-collection')
+  for (const id of required) if (!docs.has(id) && !expected.has(id)) exclude(id,'missing-detail')
+  const missing = [...expected.keys()].filter(id=>!docs.has(id)).length
+  if (missing || [...required].some(id=>!docs.has(id))) warn('missing-details')
+  const untested = missing + unknownRows
+  const bindings = {total:0,verified:0}, checkedModes = new Set(), properties = {total:0,unavailable:0}
   function group(kind,value,id,field) {
     const key = JSON.stringify([kind,value])
     if (!groups.has(key)) groups.set(key,{kind,rows:new Map()})
@@ -66,17 +152,38 @@ function report(input) {
   for (const row of docs.values()) {
     const {id,values:v={},typography:t} = row
     if (row.detached) add('issues',{id,code:'detached'})
-    if (row.propertiesUnavailable) add('issues',{id,code:'unreadable-properties'})
+    properties.total += row.properties?.length || 0
+    if (row.propertiesUnavailable) {
+      properties.unavailable++
+      add('issues',{id,code:'unreadable-properties'})
+      exclude(id,'unreadable-properties')
+    }
+    if (row.reactionsUnavailable) {
+      add('issues',{id,code:'unreadable-reactions'})
+      exclude(id,'unreadable-reactions')
+    }
+    if (row.type === 'INSTANCE' && !row.bindings?.some(link=>link.kind === 'component' && link.field === 'mainComponent'))
+      exclude(id,'unverified-master')
     if (t?.hasMissingFont) add('issues',{id,code:'missing-font'})
     if (t?.mixed) add('issues',{id,code:'mixed-text'})
     if (row.remote) add('external',{id})
     for (const link of row.bindings || []) {
       // Приватные имена свойств компонентов не нужны для нахождения потребителя.
       const field = String(link.field || '').replace(/^(properties|componentProperties)\..*/, '$1')
-      const edge = {id,field,ref:link.id,kind:link.kind}
-      if (link.status !== 'ok') add('issues',{...edge,code:link.status ?? 'unknown'})
+      const edge = {id,field,ref:link.id,kind:link.kind,mode:link.mode}
+      bindings.total++
+      if (link.status !== 'ok' || !link.id) {
+        const code = link.status === 'ok' ? 'missing' : link.status ?? 'unknown'
+        add('issues',{...edge,code})
+        exclude(id,code,{field,ref:link.id,mode:link.mode})
+      } else {
+        bindings.verified++
+        if (link.mode && (link.kind === 'collection' || link.collectionId))
+          checkedModes.add(JSON.stringify([link.collectionId || link.id,link.mode]))
+      }
       if (link.remote) add('external',edge)
       if (link.id) {
+        dependencies.add(link.id)
         add('consumers',edge)
         if (!link.remote && link.status === 'ok' && !docs.has(link.id)) warn('uninspected-references')
       }
@@ -143,9 +250,20 @@ function report(input) {
     const [first,...rest] = rows.values()
     for (const row of rest) add('matches',{group:matched,kind,...row,ref:first.id,refField:first.field,count:rows.size})
   }
+  if (screenIds !== undefined && (!Array.isArray(screenIds) || !screenIds.every(validId) ||
+      new Set(screenIds).size !== screenIds.length)) fail()
+  const screens = screenIds ?? [...expected.keys()].filter(id=>expected.get(id).screen)
+  for (const id of screens) if (expected.get(id)?.target !== 'node') exclude(id,'screen-outside-index')
+  const masters = [...expected.keys()].filter(id=>['COMPONENT','COMPONENT_SET'].includes(expected.get(id).type))
+  const excluded = new Set(buckets.exclusions.map(e=>e.id))
+  const progress = ids=>({indexed:ids.length,read:ids.filter(id=>docs.has(id) && !excluded.has(id)).length})
   for (const code of warnings) add('warnings',{code})
   const totals = Object.fromEntries(sections.map(s=>[s,buckets[s].length]))
-  const coverage = {scope:'input-only',details:docs.size,indexed:expected.size,untested,pages:pages.size,scanned:scanned.size}
+  const coverage = {scope:'input-only',complete:!warnings.size && !excluded.size && !cycles.size,
+    details:docs.size,indexed:expected.size,untested,unknownRows,missingDetails:missing,incompleteReads,
+    pages:pages.size,scanned:scanned.size,screens:{...progress(screens),candidates:!screenIds},
+    masters:progress(masters),properties,bindings,dependencies:dependencies.size,modes:checkedModes.size,exclusions:excluded.size}
+  if (summaryOnly) return {coverage,totals,warnings:[...warnings]}
   const {section,cursor,limit,id} = options
   let rows = section === 'all' ? sections.flatMap(s=>buckets[s]) : buckets[section]
   if (id) rows = rows.filter(r=>r.id === id || r.ref === id)
@@ -162,7 +280,12 @@ try {
   }
   if (![...sections,'all'].includes(options.section) || !Number.isSafeInteger(options.cursor) || options.cursor<0 ||
       !Number.isInteger(options.limit) || options.limit<1 || options.limit>100) fail()
-  console.log(JSON.stringify(report(JSON.parse(readFileSync(0,'utf8')))))
+  const data = JSON.parse(readFileSync(0,'utf8'))
+  const result = Array.isArray(data) ? report(data) : report(data.after,data.screenIds)
+  if (data.before !== undefined) {
+    result.before = report(data.before,data.beforeScreenIds ?? data.screenIds,true)
+  }
+  console.log(JSON.stringify(result))
 } catch {
   console.error('Проверьте массив ответов inventory, порядок частей и параметры --section, --id, --cursor, --limit (1–100).')
   process.exitCode = 1
