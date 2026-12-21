@@ -1,7 +1,7 @@
 // Формирует текст для Figma. Никаких сетевых вызовов и исполнения входного JSON.
 import {readFileSync} from 'node:fs'
 const key=process.argv[2]
-if(!['inventory','recovery','foundations','components','bindings','migration','documentation','verification'].includes(key))
+if(!['inventory','recovery','foundations','components','bindings','migration','documentation','quality','contrast','verification'].includes(key))
   throw Error('Укажите поддерживаемый сценарий')
 const input=JSON.parse(readFileSync(0,'utf8'))
 if (!input||typeof input!=='object'||Array.isArray(input)) throw Error('Ожидается объект')
