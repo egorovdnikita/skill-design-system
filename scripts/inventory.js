@@ -53,7 +53,7 @@ function summary(item, source) {
     try {
       if (type === 'INSTANCE' || Object.keys(item.boundVariables || {}).length ||
           ['fillStyleId','strokeStyleId','textStyleId','effectStyleId','gridStyleId'].some(key => item[key]) ||
-          item.reactions?.length || Object.keys(item.explicitVariableModes || {}).length) result.linked = true
+          item.reactions?.length || item.hyperlink || Object.keys(item.explicitVariableModes || {}).length) result.linked = true
     } catch {result.unknown = true}
   }
   return result
@@ -267,6 +267,16 @@ async function describe(key) {
           item.reactionCount = reactions.length
           for (const [i,r] of reactions.entries()) {
             await actions(r.actions?.length ? r.actions : r.action ? [r.action] : [], 'reactions.' + i + '.actions')
+          }
+        } catch {item.reactionsUnavailable = true}
+      }
+      // Текстовая ссылка может существовать без стилей, переменных и reactions.
+      if (obj.type === 'TEXT' || obj.type === 'TEXT_PATH') {
+        try {
+          for (const run of obj.getStyledTextSegments(['hyperlink'])) {
+            if (run.hyperlink?.type === 'NODE') {
+              await link('segments.' + run.start + '.' + run.end + '.hyperlink','node',run.hyperlink.value)
+            }
           }
         } catch {item.reactionsUnavailable = true}
       }

@@ -22,6 +22,10 @@ function scene() {
     async getStyleByIdAsync(id) { return id === 'S:7' ? { id } : null },
     variables: { async getVariableByIdAsync(id) {
       return id === 'v' ? { id, resolveForConsumer: () => ({ value: 0 }) } : null
+    }, async getVariableCollectionByIdAsync(id) {
+      if (id === 'c') return { id, modes: [{ modeId: 'light' }] }
+      if (id === 'brand') return { id, modes: [{ modeId: 'other' }] }
+      return null
     } }
   }
   const verify = (before, rootIds = [root.id]) => run(figma, { rootIds, before, pageId: page.id })
@@ -182,6 +186,7 @@ test('Закреплённая тема и вычисленный режим п�
   text.explicitVariableModes = { c: 'light' }
   text.resolvedVariableModes = { c: 'light' }
   const before = await verify()
+  assert.equal(before.ok, true)
   text.explicitVariableModes = {}
   const changed = await verify(before)
   assert.equal(changed.ok, false)
@@ -205,11 +210,77 @@ test('Вложенные SET_VARIABLE и SET_VARIABLE_MODE проверяют ц
   const actions = [{ type: 'SET_VARIABLE', variableId: 'gone' },
     { type: 'SET_VARIABLE_MODE', variableCollectionId: 'c', variableModeId: 'other' }]
   text.reactions = [{ actions: [{ type: 'CONDITIONAL', conditionalBlocks: [{ actions }] }] }]
-  figma.variables.getVariableCollectionByIdAsync = async () => ({ modes: [{ modeId: 'dark' }] })
+  figma.variables.getVariableCollectionByIdAsync = async id => ({ id, modes: [{ modeId: 'dark' }] })
   assert.equal((await verify()).roots[0].broken, 2)
   actions[0].variableId = 'v'
   actions[1].variableModeId = 'dark'
   assert.equal((await verify()).ok, true)
   figma.variables.getVariableCollectionByIdAsync = async () => { throw Error('access') }
   assert.equal((await verify()).unverified[0].reason, 'mode-unavailable')
+})
+
+test('У VariableData с вложенным алиасом проверяется только ID внутренней ссылки', async () => {
+  const { verify, text } = scene()
+  const data = { type: 'VARIABLE_ALIAS', resolvedType: 'FLOAT', value: { type: 'VARIABLE_ALIAS', id: 'v' } }
+  text.reactions = [{ actions: [{ type: 'CONDITIONAL', conditionalBlocks: [{
+    condition: { type: 'EXPRESSION', value: { expressionFunction: 'GREATER_THAN',
+      expressionArguments: [data, { type: 'FLOAT', value: 0 }] } },
+    actions: [{ type: 'SET_VARIABLE', variableId: 'v', variableValue: data }]
+  }] }] }]
+  const before = await verify()
+  assert.equal(before.ok, true)
+  assert.equal(before.roots[0].broken, 0)
+  data.value.id = 'gone'
+  const changed = await verify(before)
+  assert.equal(changed.roots[0].broken, 1)
+  assert.deepEqual(changed.changes[0].fields, ['prototype'])
+})
+test('Пустая цель NODE выявляется отдельно от BACK, CLOSE и прокрутки к существующему слою', async () => {
+  const { verify, text, root } = scene()
+  const actions = [{ type: 'BACK' }, { type: 'CLOSE' },
+    { type: 'NODE', navigation: 'SCROLL_TO', destinationId: root.id, transition: null }]
+  text.reactions = [{ actions }]
+  assert.equal((await verify()).ok, true)
+  actions.push({ type: 'NODE', navigation: 'NAVIGATE', destinationId: null, transition: null })
+  const broken = await verify()
+  assert.equal(broken.roots[0].broken, 1)
+  assert.equal(broken.ok, false)
+  actions[2].destinationId = null
+  assert.equal((await verify()).roots[0].broken, 2)
+})
+test('Закреплённый и вычисленный режимы проверяются по коллекции даже без действий прототипа', async () => {
+  const { verify, text, figma } = scene()
+  text.explicitVariableModes = { gone: 'light' }
+  text.resolvedVariableModes = { c: 'missing' }
+  const result = await verify()
+  assert.equal(result.ok, false)
+  assert.equal(result.complete, true)
+  assert.equal(result.roots[0].broken, 2)
+  figma.variables.getVariableCollectionByIdAsync = async () => { throw Error('access') }
+  const denied = await verify()
+  assert.equal(denied.complete, false)
+  assert.equal(denied.unverified[0].reason, 'mode-unavailable')
+})
+test('Потеря свойства, его связи или переопределения видна без изменения мастера и PNG', async () => {
+  const { verify, root, text, page } = scene()
+  root.type = 'INSTANCE'
+  root.getMainComponentAsync = async () => ({ id: '1:9', type: 'COMPONENT', parent: page })
+  root.componentProperties = { Label: { type: 'TEXT', value: 'Скрытое значение' } }
+  root.overrides = [{ id: text.id, overriddenFields: ['name', 'characters'] }]
+  text.componentPropertyReferences = { characters: 'Label' }
+  const before = await verify()
+  assert.equal(before.ok, true)
+  assert.doesNotMatch(JSON.stringify(before), /Скрытое значение|Label/)
+  root.overrides[0].overriddenFields.reverse()
+  assert.equal((await verify(before)).ok, true)
+  for (const [node, key, replacement] of [[root, 'componentProperties', {}], [root, 'overrides', []],
+    [text, 'componentPropertyReferences', null]]) {
+    const old = node[key]
+    node[key] = replacement
+    const report = await verify(before)
+    assert.equal(report.ok, false)
+    assert.deepEqual(report.changes, [])
+    assert.deepEqual(report.linksChanged, [root.id])
+    node[key] = old
+  }
 })

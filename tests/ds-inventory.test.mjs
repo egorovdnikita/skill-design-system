@@ -265,3 +265,23 @@ test('1000 слоёв читаются пакетами с ограничени�
   assert.ok(walks<17 && results[1].count<50);
   t.diagnostic(JSON.stringify(results));
 });
+
+test('Входящие ссылки из обычного текста учитываются даже без смешанных стилей, URL остаются в Figma',async()=>{
+  const target={id:'dest',type:'FRAME'};
+  const text={id:'text',type:'TEXT',hyperlink:{type:'NODE',value:target.id},
+    getStyledTextSegments(keys){
+      assert.deepEqual(keys,['hyperlink']);
+      return [{start:0,end:5,characters:'private',hyperlink:this.hyperlink},
+        {start:5,end:8,hyperlink:{type:'NODE',value:'gone'}},
+        {start:8,end:10,hyperlink:{type:'URL',value:'https://example.com/private'}}];
+    }};
+  const figma=withPage([text,target]);
+  assert.equal((await read(figma,{kind:'nodes',pageId:'p'})).items[0].linked,true);
+  const report=(await detail(figma,text.id)).items[0];
+  assert.deepEqual(report.bindings.map(b=>[b.field,b.id,b.status]),[
+    ['segments.0.5.hyperlink','dest','ok'],['segments.5.8.hyperlink','gone','missing']
+  ]);
+  assert.doesNotMatch(JSON.stringify(report),/private|example\.com/);
+  text.getStyledTextSegments=()=>{throw Error('no access')};
+  assert.equal((await detail(figma,text.id)).items[0].reactionsUnavailable,true);
+});

@@ -28,7 +28,7 @@ function canonical(v, visual = false) {
   if (v !== undefined && v === figma.mixed) return ['mixed']
   if (Array.isArray(v)) return v.map(item => canonical(item, visual))
   if (!v || typeof v !== 'object') return v
-  const result = {}
+  const result = Object.create(null)
   for (const key of Object.keys(v).sort()) {
     if (visual && key === 'boundVariables') continue
     result[key] = canonical(v[key], visual)
@@ -69,7 +69,9 @@ async function lookup(cache, key, fn) {
 // Сохраняем адрес каждой ссылки. Набор ID годится только для кеша чтения.
 function refs(value, key, ctx) {
   if (!value || typeof value !== 'object') return
-  if (value.type === 'VARIABLE_ALIAS' || value.type === 'SET_VARIABLE') {
+  // В выражениях VariableData оборачивает VariableAlias. ID есть только у внутренней ссылки.
+  const alias = value.type === 'VARIABLE_ALIAS' && value.value?.type !== 'VARIABLE_ALIAS'
+  if (alias || value.type === 'SET_VARIABLE') {
     const target = value.type === 'VARIABLE_ALIAS' ? value.id : value.variableId
     ctx.links.push([key, value.type, target])
     if (validId(target)) ctx.aliases.add(target)
@@ -79,8 +81,11 @@ function refs(value, key, ctx) {
     ctx.modes.push([value.variableCollectionId, value.variableModeId])
     ctx.links.push([key, value.type, value.variableCollectionId, value.variableModeId])
   }
-  if (value.destinationId) ctx.destinations.add(value.destinationId)
-  if (value.type === 'NODE' && validId(value.value)) ctx.destinations.add(value.value)
+  if (value.type === 'NODE') {
+    const target = 'value' in value ? value.value : value.destinationId
+    if (validId(target)) ctx.destinations.add(target)
+    else ctx.broken++
+  } else if (value.destinationId) ctx.destinations.add(value.destinationId)
   for (const field of Object.keys(value).sort()) refs(value[field], key.concat(field), ctx)
 }
 function note(id, reason) {
@@ -111,9 +116,18 @@ async function snapshot(root) {
         } else refs(value, prefix.concat(field), ctx)
       }
     }
-    rows.modes.push([path, n.explicitVariableModes || {}, n.resolvedVariableModes || {}])
+    const explicit = n.explicitVariableModes || {}, resolved = n.resolvedVariableModes || {}
+    rows.modes.push([path, explicit, resolved])
+    ctx.modes.push(...Object.entries(explicit), ...Object.entries(resolved))
     collect(n, [], [...styles, 'boundVariables', 'reactions', 'fills', 'strokes', 'effects', 'layoutGrids'])
-    if (n.type === 'INSTANCE') collect(n, [], ['componentProperties'])
+    if (n.type === 'INSTANCE') {
+      const props = n.componentProperties || {}
+      refs(props, ['componentProperties'], ctx)
+      const overrides = (n.overrides || []).map(o => [o.id, [...o.overriddenFields].sort()])
+      overrides.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+      ctx.links.push([['componentProperties'], hash(props)], [['overrides'], hash(overrides)])
+    }
+    if (n.componentPropertyReferences) ctx.links.push([['componentPropertyReferences'], hash(n.componentPropertyReferences)])
     // В PNG корня нет скрытых состояний. Сравниваем графику каждого слоя
     // по значениям, оставляя ID стилей и переменных в отдельном отчёте.
     const visual = pick(n, appearance)
@@ -164,12 +178,15 @@ async function snapshot(root) {
       if (!validId(collection) || !validId(mode)) { broken++; continue }
       try {
         const group = await lookup(collectionCache, collection, k => figma.variables.getVariableCollectionByIdAsync(k))
-        if (!group || !group.modes.some(m => m.modeId === mode)) broken++
+        if (!group || group.removed || !group.modes.some(m => m.modeId === mode)) broken++
+        else if (group.id !== collection) note(n.id, 'mode-unavailable')
       } catch { note(n.id, 'mode-unavailable') }
     }
     for (const key of ctx.destinations) {
       try {
-        if (!await lookup(nodeCache, key, k => figma.getNodeByIdAsync(k))) broken++
+        const target = await lookup(nodeCache, key, k => figma.getNodeByIdAsync(k))
+        if (!target || target.removed) broken++
+        else if (target.id !== key) note(n.id, 'target-unavailable')
       } catch { note(n.id, 'target-unavailable') }
     }
     if (master || ctx.links.length) rows.links.push([path, master, ctx.links])
