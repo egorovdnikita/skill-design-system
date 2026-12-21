@@ -18,6 +18,7 @@ function fixture() {
     }
     if (type === 'TEXT') {
       let content = ''
+      n.getStyledTextSegments = () => [{start:0, end:content.length, characters:content}]
       Object.defineProperty(n, 'characters', {
         get() { return content },
         set(text) {
@@ -200,4 +201,38 @@ test('Подмена переменной, неизвестная карта и 
     assert.equal(result.errors[0].code, code)
     assert.deepEqual(result.mutatedNodeIds, [])
   }
+})
+test('Отступы абзацев и изменения отдельных диапазонов защищены отпечатком таблицы',async()=>{
+  for(const change of [
+    cell=>cell.paragraphIndent=37,
+    cell=>cell.listSpacing=12,
+    cell=>cell.textWrapStyle='BALANCE',
+    cell=>{
+      const previous=cell.getStyledTextSegments
+      cell.getStyledTextSegments=keys=>previous().map(run=>keys.includes('openTypeFeatures')
+        ? {...run,openTypeFeatures:{LIGA:false}} : run)
+    }
+  ]){
+    const f=fixture()
+    const {frameId,rowMap,guard:stamp}=await f.apply()
+    const cell=f.nodes.get(rowMap[0].rowId).children[1]
+    change(cell)
+    f.vars[0].name='updated'
+    const result=await f.run({frameId,rowMap,stamp})
+    assert.equal(result.errors[0].code,'manual-changes')
+    assert.deepEqual(result.mutatedNodeIds,[])
+  }
+})
+test('При изменении данных во время загрузки шрифта прежняя версия таблицы сохранена',async()=>{
+  const f=fixture()
+  const {frameId,rowMap,guard:stamp}=await f.apply()
+  const original=f.nodes.get(rowMap[0].rowId).children[1].characters
+  f.vars[0].name='first-name'
+  const preview=await f.run({frameId,rowMap,stamp})
+  const load=f.api.loadFontAsync
+  f.api.loadFontAsync=async font=>{await load(font);f.vars[0].name='another-name'}
+  const result=await f.run({frameId,rowMap,stamp:preview.stamp,apply:true,checkpoint:'v'})
+  assert.equal(result.errors[0].code,'stale-plan')
+  assert.deepEqual(result.mutatedNodeIds,[])
+  assert.equal(f.nodes.get(rowMap[0].rowId).children[1].characters,original)
 })

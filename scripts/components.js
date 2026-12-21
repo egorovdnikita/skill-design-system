@@ -62,6 +62,10 @@ function capture(node) {
   created.add(node.id)
   for (const child of descendants(node)) capture(child)
 }
+const textRunFields = ('fontName fontStyle fontSize fontWeight textStyleId fillStyleId fills letterSpacing '+
+  'lineHeight textCase textDecoration textDecorationStyle textDecorationOffset textDecorationThickness '+
+  'textDecorationColor textDecorationSkipInk hyperlink boundVariables openTypeFeatures listOptions '+
+  'listSpacing indentation paragraphIndent paragraphSpacing textWrapStyle textStyleOverrides').split(' ')
 function model(node,isRoot) {
   const row = {}
   for (const key of ('width height visible opacity fills strokes strokeWeight effects layoutGrids fillStyleId '+
@@ -69,18 +73,30 @@ function model(node,isRoot) {
     'paddingBottom itemSpacing cornerRadius topLeftRadius topRightRadius bottomLeftRadius bottomRightRadius '+
     'resolvedVariableModes explicitVariableModes characters fontName fontSize fontWeight letterSpacing lineHeight '+
     'textStyleId textAutoResize textCase textDecoration textAlignHorizontal textAlignVertical paragraphSpacing '+
-    'paragraphIndent layoutSizingHorizontal layoutSizingVertical layoutAlign layoutGrow layoutPositioning '+
+    'paragraphIndent listSpacing hangingList hangingPunctuation leadingTrim textWrapStyle textTruncation maxLines '+
+    'layoutSizingHorizontal layoutSizingVertical layoutAlign layoutGrow layoutPositioning '+
     'minWidth minHeight maxWidth maxHeight constraints layoutWrap primaryAxisAlignItems counterAxisAlignItems '+
     'primaryAxisSizingMode counterAxisSizingMode counterAxisSpacing clipsContent blendMode rotation isMask '+
     'strokeAlign strokeTopWeight strokeBottomWeight strokeLeftWeight strokeRightWeight cornerSmoothing '+
+    'counterAxisAlignContent itemReverseZIndex strokesIncludedInLayout isExposedInstance '+
     'strokeCap strokeJoin dashPattern vectorPaths reactions').split(' ')) {
     if (key in node) row[key] = node[key] === figma.mixed ? 'mixed' : node[key]
   }
+  if (node.layoutMode === 'GRID') {
+    for (const key of ['gridRowCount','gridColumnCount','gridRowGap','gridColumnGap','gridAutoTracks','gridItemsPositioning'])
+      if (key in node) row[key] = node[key]
+    for (const key of ['gridRowSizes','gridColumnSizes']) if (key in node)
+      row[key] = node[key].map(track=>track.type === 'HUG' ? {type:track.type} : {type:track.type,value:track.value})
+  }
+  if (node.parent?.layoutMode === 'GRID') {
+    for (const key of ['gridRowAnchorIndex','gridColumnAnchorIndex','gridRowSpan','gridColumnSpan',
+      'gridChildHorizontalAlign','gridChildVerticalAlign']) if (key in node) row[key] = node[key]
+  }
   if (!isRoot) Object.assign(row,{type:node.type,name:node.name,x:node.x,y:node.y})
+  row.references = node.componentPropertyReferences || {}
   row.childrenCount = descendants(node).length
-  if (node.type === 'TEXT' && node.characters.length) row.runs = node.getStyledTextSegments(
-    ['fontName','fontSize','fontWeight','textStyleId','fillStyleId','fills','letterSpacing',
-     'lineHeight','textCase','textDecoration','hyperlink','boundVariables'])
+  if ((node.type === 'TEXT' || node.type === 'TEXT_PATH') && node.characters.length)
+    row.runs = node.getStyledTextSegments(textRunFields)
   if (node.type === 'INSTANCE') row.properties = node.componentProperties
   return row
 }
@@ -163,7 +179,7 @@ async function verify(entries, owner, variants) {
   for (const [i,entry] of entries.entries()) {
     const component = variants[i]
     check(component && component.type === 'COMPONENT' && component.name === entry.name,'variant-mismatch')
-    await geometry(entry,component)
+    const planned = new Map()
     for (const prop of entry.props) {
       const n = at(component,prop.path)
       const key = n.componentPropertyReferences?.[prop.field]
@@ -172,16 +188,23 @@ async function verify(entries, owner, variants) {
         props[key]?.type === spec.type,'property-mismatch')
       check(same(props[key].defaultValue,spec.value) && !Object.keys(props[key].boundVariables || {}).length,
         'property-default')
+      check(!props[key].preferredValues?.length,'property-preferences')
+      if (!planned.has(n.id)) planned.set(n.id,[])
+      planned.get(n.id).push(prop.field)
     }
+    await geometry(entry,component,planned)
     out.variants.push({sourceId:entry.frame.id,componentId:component.id})
   }
   out.ownerId = owner.id
 }
-async function geometry(entry, component) {
+async function geometry(entry, component, planned) {
   const current = []
   async function visit(n,root) {
     check(current.length < entry.snapshot.length,'copy-differs')
-    current.push(await readModel(n,root))
+    const view = await readModel(n,root)
+    // Убираем из снимка только проверенные выше связи, добавленные при сборке.
+    for (const field of planned.get(n.id) || []) delete view.references[field]
+    current.push(view)
     for (const child of descendants(n)) await visit(child,false)
   }
   await visit(component,true)

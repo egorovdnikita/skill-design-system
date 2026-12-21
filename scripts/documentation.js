@@ -23,13 +23,26 @@ const fields = ('id name type x y width height rotation visible locked opacity b
   'counterAxisAlignItems itemSpacing paddingLeft paddingRight paddingTop paddingBottom ' +
   'topLeftRadius topRightRadius bottomLeftRadius bottomRightRadius fills strokes strokeWeight ' +
   'fillStyleId strokeStyleId effects effectStyleId boundVariables explicitVariableModes ' +
-  'fontName fontSize textStyleId characters lineHeight letterSpacing textAlignHorizontal ' +
+  'fontName fontSize fontWeight textStyleId characters lineHeight letterSpacing textAlignHorizontal ' +
+  'paragraphSpacing paragraphIndent listSpacing hangingList hangingPunctuation leadingTrim textWrapStyle ' +
+  'textTruncation maxLines textDecorationStyle textDecorationColor textDecorationThickness ' +
+  'textDecorationOffset textDecorationSkipInk ' +
   'textAlignVertical textAutoResize textDecoration textCase hyperlink reactions').split(' ')
+const runFields = ('fontName fontStyle fontSize fontWeight textStyleId fillStyleId fills letterSpacing ' +
+  'lineHeight textCase textDecoration textDecorationStyle textDecorationOffset textDecorationThickness ' +
+  'textDecorationColor textDecorationSkipInk hyperlink boundVariables openTypeFeatures listOptions ' +
+  'listSpacing indentation paragraphIndent paragraphSpacing textWrapStyle textStyleOverrides').split(' ')
 function signature(node) {
   const data = {}
   for (const field of fields) if (field in node) data[field] = node[field]
+  if (node.type === 'TEXT' && node.characters.length)
+    data.runs = node.getStyledTextSegments(runFields)
   if ('children' in node) data.children = node.children.map(signature)
   return data
+}
+function sourceSignature(collection, variables) {
+  return fingerprint([collection?.id, collection?.remote, collection?.name, collection?.modes, collection?.variableIds,
+    variables.map(v => [v?.id, v?.remote, v?.variableCollectionId, v?.name, v?.resolvedType, v?.scopes])])
 }
 
 const types = { FLOAT: 'Число', STRING: 'Строка', BOOLEAN: 'Условие', COLOR: 'Цвет' }
@@ -144,8 +157,11 @@ try {
     ids.splice(0, ids.length, ...known, ...ids.filter(key => !known.includes(key)))
   }
   const all = [{ path: 'Переменная', type: 'Тип', scope: 'Область применения', variable: null }]
-  for (const key of ids) {
-    const v = await figma.variables.getVariableByIdAsync(key)
+  const readVariables = () => Promise.all(ids.map(key => figma.variables.getVariableByIdAsync(key)))
+  const variables = await readVariables()
+  const source = sourceSignature(coll, variables)
+  for (const [i, key] of ids.entries()) {
+    const v = variables[i]
     check(v && v.id === key && !v.remote && v.variableCollectionId === collectionId &&
       Object.prototype.hasOwnProperty.call(types, v.resolvedType) && Array.isArray(v.scopes), 'variable')
     const chip = v.resolvedType === 'COLOR' && v.scopes.some(s => ['ALL_SCOPES', 'ALL_FILLS', 'SHAPE_FILL'].includes(s))
@@ -218,6 +234,9 @@ try {
     check(fonts.some(v => v.fontName.family === font.family && v.fontName.style === font.style), 'font')
     await figma.loadFontAsync(font)
   }
+  // Пока загружались шрифты, библиотека могла измениться независимо от карточки.
+  const [fresh, values] = await Promise.all([figma.variables.getVariableCollectionByIdAsync(collectionId), readVariables()])
+  check(source === sourceSignature(fresh, values), 'stale-plan')
   if (!root) {
     root = block(null, name, 'VERTICAL', 912, 24, 24, 0, 0x191c21)
     result.frameId = root.id

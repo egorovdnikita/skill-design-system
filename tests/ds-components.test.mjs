@@ -214,3 +214,57 @@ test('До создания нужно проверить имя на остал
   assert.equal((await run({catalog:[conflict]})).errors[0].code,'name-conflict')
   assert.equal(page.children.length,1)
 })
+test('Сетка и размеры треков входят в пробу и повторную сверку мастера',async()=>{
+  for(const change of [
+    frame=>frame.gridColumnGap=32,
+    frame=>frame.gridRowSizes=[{type:'FIXED',value:32}],
+    frame=>frame.gridAutoTracks='ROWS',
+    frame=>frame.children[0].gridColumnSpan=2
+  ]){
+    const {page,run,apply}=setup()
+    const source=page.children[0]
+    Object.assign(source,{layoutMode:'GRID',gridColumnGap:8,gridAutoTracks:'NONE',
+      gridRowSizes:[Object.create({type:'FIXED',value:24})]})
+    source.children[0].gridColumnSpan=1
+    const plan=await run()
+    change(source)
+    const stale=await run({apply:true,stamp:plan.stamp,checkpoint:'v'})
+    assert.equal(stale.errors[0].code,'stale-plan')
+    assert.equal(page.children.length,1)
+    const {ownerId}=await apply()
+    page.children[1].gridColumnSizes=[{type:'FLEX',value:2}]
+    assert.equal((await run({existingId:ownerId})).errors[0].code,'copy-differs')
+  }
+})
+test('Ручные правки сегмента, переноса и интервала списка требуют сверки',async()=>{
+  for(const change of [
+    label=>label.listSpacing=12,
+    label=>label.textWrapStyle='BALANCE',
+    label=>label.getStyledTextSegments=keys=>[{fontName:label.fontName,...(keys.includes('openTypeFeatures')
+      ? {openTypeFeatures:{LIGA:false}} : {})}]
+  ]){
+    const {page,run,apply}=setup()
+    const {ownerId}=await apply()
+    change(page.children[1].children[0])
+    const result=await run({existingId:ownerId})
+    assert.equal(result.errors[0].code,'copy-differs')
+    assert.equal(result.unchanged,false)
+  }
+})
+test('Лишние привязки, предпочтительные замены и новые свойства мастера образуют конфликт',async()=>{
+  for(const [change,code] of [
+    [m=>m.children[1].componentPropertyReferences={visible:'Show Icon#'+m.id},'copy-differs'],
+    [m=>m.children[0].componentPropertyReferences.visible='Show Icon#'+m.id,'copy-differs'],
+    [m=>m.componentPropertyDefinitions['Icon#'+m.id].preferredValues=[{type:'COMPONENT',key:'other'}],'property-preferences'],
+    [m=>m.componentPropertyDefinitions['Extra#'+m.id]={type:'BOOLEAN',defaultValue:true},'property-count']
+  ]){
+    const {page,run,apply}=setup()
+    const {ownerId}=await apply()
+    const master=page.children[1]
+    change(master)
+    const result=await run({existingId:ownerId})
+    assert.equal(result.errors[0].code,code)
+    assert.equal(result.unchanged,false)
+    assert.deepEqual(result.mutatedNodeIds,[])
+  }
+})
