@@ -187,3 +187,109 @@ test('Изменение рендера того же размера между 
   assert.equal((await run({ apply: true, stamp: trial.stamp, checkpoint: 'v' })).errors[0].code, 'stale-plan')
   assert.equal(settings.createCount, 0)
 })
+
+test('Закреплённый Light нельзя заменить наследуемым Light, в том числе на скрытом ребёнке', async () => {
+  for (const child of [false, true]) {
+    const { source, master, screen, run, settings } = setup()
+    const a = child ? source.children[1] : source, b = child ? master.children[1] : master
+    screen.explicitVariableModes = { theme: 'Light' }
+    a.resolvedVariableModes = b.resolvedVariableModes = { theme: 'Light' }
+    a.explicitVariableModes = { theme: 'Light' }
+    assert.equal((await run()).errors[0].code, 'different-modes')
+    b.explicitVariableModes = { theme: 'Light' }
+    b.resolvedVariableModes = { theme: 'Light', density: 'compact' }
+    assert.equal((await run()).errors[0].code, 'different-modes')
+    assert.equal(settings.createCount, 0)
+  }
+})
+test('Режимы мастера и нового экземпляра сверяются отдельно, включая бренд и плотность', async () => {
+  for (const loseMode of [false, true]) {
+    const { source, master, apply, screen, settings, all } = setup()
+    function setModes(node) {
+      node.explicitVariableModes = { brand: 'A' }
+      node.resolvedVariableModes = { brand: 'A', theme: 'Dark' }
+      node.children[0].explicitVariableModes = { density: 'compact' }
+      node.children[0].resolvedVariableModes = { ...node.resolvedVariableModes, density: 'compact' }
+    }
+    setModes(source)
+    setModes(master)
+    settings.afterCreate = node => {
+      setModes(node)
+      if (loseMode) node.children[0].explicitVariableModes = {}
+    }
+    const report = await apply()
+    if (loseMode) {
+      assert.equal(report.errors[0].code, 'modes-changed')
+      assert.equal(report.rolledBack, true)
+      assert.equal(screen.children[1], source)
+    } else {
+      assert.equal(report.ok, true)
+      assert.deepEqual(all.get(report.instanceId).children[0].explicitVariableModes, { density: 'compact' })
+    }
+  }
+})
+test('Привязки диапазонов текста с одинаковым кеглем сверяются по позиции', async () => {
+  const { source, master, run } = setup()
+  const ranges = ids => fields => {
+    const visible = { fontName: { family: 'Inter', style: 'Regular' }, fontSize: 16 }
+    if (!fields.includes('boundVariables')) return [visible]
+    return ids.map((id, start) => ({ ...visible, start, end: start + 1, boundVariables: { fontSize: { id } } }))
+  }
+  source.children[0].getStyledTextSegments = ranges(['a', 'b'])
+  master.children[0].getStyledTextSegments = ranges(['b', 'a'])
+  assert.equal((await run()).errors[0].code, 'different-content')
+})
+for (const [name, code, change] of [
+  ['переход', 'incoming-prototype', ({ screen, source }) => { screen.reactions = [{ actions: [{ destinationId: source.id }] }] }],
+  ['текстовая ссылка', 'incoming-text', ({ master, source }) => {
+    const label = master.children[0], read = label.getStyledTextSegments
+    label.getStyledTextSegments = function (fields) {
+      return fields.length === 1 ? [{ hyperlink: { type: 'NODE', value: source.id } }] : read.call(this)
+    }
+  }],
+  ['начало сценария', 'flow-start', ({ source, page }) => { page.flowStartingPoints = [{ nodeId: source.id }] }],
+  ['изображение', 'changed-during-probe', ({ source }) => { source.children[1].fills[0].imageHash = 'edited' }],
+  ['подпись мастера', 'changed-during-probe', ({ master }) => { master.children[0].characters += '!' }],
+  ['режим', 'changed-during-probe', ({ source }) => { source.explicitVariableModes = { theme: 'Dark' } }]
+]) {
+  test('Запись отменяется при изменении во время экспорта · ' + name, async () => {
+    const setupData = setup()
+    const { settings, source, screen, run } = setupData
+    const trial = await run()
+    const render = screen.exportAsync
+    screen.exportAsync = function () { change(setupData); return render.call(this) }
+    const result = await run({ apply: true, checkpoint: 'v', stamp: trial.stamp })
+    assert.equal(result.errors[0].code, code)
+    assert.deepEqual(result.createdNodeIds, [])
+    assert.deepEqual(result.mutatedNodeIds, [])
+    assert.equal(settings.createCount, 0)
+    assert.equal(source.parent, screen)
+  })
+}
+test('Новый переход после установки во время проверки PNG требует возврата исходника', async () => {
+  const { settings, source, screen, apply } = setup()
+  settings.afterCreate = n => {
+    const render = n.exportAsync
+    n.exportAsync = function () {
+      screen.reactions = [{ actions: [{ destinationId: source.id }] }]
+      return render.call(this)
+    }
+  }
+  const result = await apply()
+  assert.equal(result.errors[0].code, 'incoming-prototype')
+  assert.equal(result.rolledBack, true)
+  assert.equal(screen.children[1], source)
+})
+test('Повторная сверка замечает потерю закреплённого режима на ребёнке', async () => {
+  const { source, master, settings, run, apply, all } = setup()
+  const pin = n => { n.children[0].explicitVariableModes = { theme: 'Light' } }
+  pin(source)
+  pin(master)
+  settings.afterCreate = pin
+  const { instanceId, archiveId } = await apply()
+  all.get(instanceId).children[0].explicitVariableModes = {}
+  const repeat = await run({ instanceId, archiveId })
+  assert.equal(repeat.errors[0].code, 'modes-changed')
+  assert.equal(repeat.unchanged, false)
+  assert.equal(settings.createCount, 1)
+})

@@ -33,14 +33,83 @@ function canonical(value, visual = false) {
   if (isMixed(value)) fail('mixed')
   if (Array.isArray(value)) return value.map(v => canonical(v, visual))
   if (!value || typeof value !== 'object') return value
-  const out = {}
+  const out = Object.create(null)
   for (const key of Object.keys(value).sort()) {
     if (visual && key === 'boundVariables') continue
     out[key] = canonical(value[key], visual)
   }
   return out
 }
-const same = (a, b) => JSON.stringify(canonical(a, true)) === JSON.stringify(canonical(b, true))
+const same = (a, b, visual = false) => JSON.stringify(canonical(a, visual)) === JSON.stringify(canonical(b, visual))
+const textBindings = ['fontFamily', 'fontStyle', 'fontWeight', 'fontSize', 'lineHeight', 'letterSpacing',
+  'paragraphSpacing', 'paragraphIndent']
+const runs = n => n.type === 'TEXT' && n.characters.length
+  ? n.getStyledTextSegments(['fontName', 'fontSize', 'fontWeight', 'textStyleId', 'fillStyleId', 'fills',
+      'letterSpacing', 'lineHeight', 'textDecoration', 'textCase', 'hyperlink', 'boundVariables'])
+  : []
+const modes = n => canonical([n.explicitVariableModes || {}, n.resolvedVariableModes || {}])
+// Ключ содержит путь до конкретного поля, включая индекс краски, эффекта или стопа градиента.
+function nestedLinks(value, path, out, op) {
+  if (!value || typeof value !== 'object') return
+  for (const [key, item] of Object.entries(value)) {
+    if (key !== 'boundVariables') nestedLinks(item, path + '/' + key, out, op)
+    else for (const [field, alias] of Object.entries(item || {})) {
+      if (op?.kind === 'paint' && path === op.field + '/' + op.index && field === 'color') continue
+      assert(id(alias?.id), 'unknown-binding')
+      out[path + '/' + field] = alias.id
+    }
+  }
+}
+function styleLinks(n, field, style = false, op) {
+  const out = {}
+  const [, local, remote] = styles[field]
+  if (local) {
+    const key = style ? remote : local
+    assert(!isMixed(n[key]), 'mixed')
+    nestedLinks(n[key], local, out, op)
+    // Сводный массив Figma не указывает индекс краски. Без точной карты запись небезопасна.
+    for (const alias of n.boundVariables?.[key] || []) {
+      if (op?.kind === 'paint' && local === op.field && alias.id === n[key]?.[op.index]?.boundVariables?.color?.id) continue
+      assert(id(alias.id) && Object.values(out).includes(alias.id), 'unknown-binding')
+    }
+  } else {
+    const sources = [n.boundVariables, ...(style ? [] : runs(n).map(run => run.boundVariables))]
+    for (const values of sources) for (const key of textBindings) {
+      if (!values?.[key]) continue
+      for (const alias of [].concat(values[key])) {
+        assert(id(alias?.id) && (!out[key] || out[key] === alias.id), 'mixed-binding')
+        out[key] = alias.id
+      }
+    }
+  }
+  return out
+}
+function links(n, op) {
+  const out = {}
+  for (const field of Object.keys(styles)) {
+    if (n[field] && !(op?.kind === 'style' && field === op.field)) out['style/' + field] = n[field]
+    if (field !== 'textStyleId' || n.type === 'TEXT') Object.assign(out, styleLinks(n, field, false, op))
+  }
+  for (const [key, alias] of Object.entries(n.boundVariables || {})) {
+    if (['fills', 'strokes', 'effects', 'layoutGrids', ...textBindings].includes(key)) continue
+    if (op?.kind === 'field' && key === op.field) continue
+    out['variable/' + key] = alias
+  }
+  for (const run of runs(n)) {
+    const range = 'range/' + run.start + '/' + run.end + '/'
+    for (const field of ['textStyleId', 'fillStyleId']) {
+      if (run[field] && !(op?.kind === 'style' && field === op.field)) out[range + field] = run[field]
+    }
+    const paints = {}
+    nestedLinks(run.fills, 'fills', paints, op)
+    for (const [key, value] of Object.entries(paints)) out[range + key] = value
+    for (const [key, alias] of Object.entries(run.boundVariables || {})) out[range + key] = alias
+  }
+  return canonical(out)
+}
+function preserve(before, after) {
+  for (const [key, value] of Object.entries(before)) assert(same(value, after[key]), 'binding-loss')
+}
 // Отпечаток нужен только для обнаружения изменений между двумя вызовами.
 function fingerprint(value) {
   const text = JSON.stringify(canonical(value))
@@ -69,10 +138,9 @@ async function checkText(n) {
   const values = pick(n, textKeys)
   await font(values.fontName)
   if (n.characters.length) {
-    const runs = n.getStyledTextSegments(['fontName', 'fontSize', 'textStyleId', 'fillStyleId', 'fills',
-      'letterSpacing', 'lineHeight', 'textDecoration', 'textCase', 'hyperlink'])
-    assert(runs.length === 1, 'mixed')
-    return runs[0].hyperlink ?? null
+    const segments = runs(n)
+    assert(segments.length === 1, 'mixed')
+    return segments[0].hyperlink ?? null
   }
   return null
 }
@@ -95,6 +163,38 @@ function context(node, page) {
   }
   assert(p && p.id === page.id && node.type !== 'PAGE', 'wrong-page')
 }
+function properties(values) {
+  const props = Object.create(null)
+  for (const [key, p] of Object.entries(values || {})) {
+    const name = key.replace(/#\d+:\d+$/, '')
+    assert(!Object.hasOwnProperty.call(props, name), 'ambiguous-property')
+    props[name] = p
+  }
+  return canonical(props)
+}
+function definitions(master) {
+  const owner = master?.parent?.type === 'COMPONENT_SET' ? master.parent : master
+  return properties(owner?.componentPropertyDefinitions)
+}
+function checkProperties(props, master, prev) {
+  const defs = definitions(master), previous = definitions(prev)
+  assert(same(Object.keys(props), Object.keys(defs)), 'property-schema')
+  for (const [name, p] of Object.entries(props)) {
+    const def = defs[name], old = previous[name]
+    assert(def.type === p.type && ['BOOLEAN', 'TEXT', 'VARIANT', 'INSTANCE_SWAP'].includes(p.type), 'property-schema')
+    assert(typeof p.value === (p.type === 'BOOLEAN' ? 'boolean' : 'string') &&
+      typeof def.defaultValue === typeof p.value, 'property-value')
+    if (p.type === 'VARIANT') {
+      assert(def.variantOptions?.includes(p.value) && master.variantProperties?.[name] === p.value, 'property-variant')
+      if (old) assert(same(old.variantOptions?.slice().sort(), def.variantOptions.slice().sort()), 'property-variant')
+    }
+    if (p.type === 'INSTANCE_SWAP') {
+      assert(id(p.value) && same(p.preferredValues || [], def.preferredValues || []), 'property-swap')
+    }
+    if (old) assert(same(old.boundVariables, def.boundVariables), 'property-binding')
+  }
+  return [defs, previous, master.variantProperties]
+}
 // Для замены мастера проверяем видимые и скрытые слои. Различия в именах
 // и вложенных мастерах требуют отдельной карты переноса.
 async function model(root) {
@@ -106,7 +206,8 @@ async function model(root) {
     const row = {
       path, node: path ? [n.type, n.name, n.x, n.y, n.rotation] : [],
       shape: pick(n, path ? shapeKeys : ['width', 'height', 'layoutMode']),
-      visual: pick(n, visualKeys)
+      visual: pick(n, visualKeys), links: links(n), modes: modes(n),
+      references: n.componentPropertyReferences || {}
     }
     if (n.type === 'TEXT') {
       row.text = n.characters
@@ -117,6 +218,7 @@ async function model(root) {
       const master = await n.getMainComponentAsync()
       assert(master, 'nested-master')
       row.master = master.id
+      row.props = properties(n.componentProperties)
     }
     rows.push(row)
     if ('children' in n) {
@@ -136,12 +238,7 @@ async function model(root) {
     assert(paths.has(o.id) && o.overriddenFields.every(k => ['characters', 'name'].includes(k)), 'unsafe-override')
     return [paths.get(o.id), o.overriddenFields.slice().sort()]
   })
-  const props = {}
-  for (const [key, p] of Object.entries(root.componentProperties)) {
-    const name = key.split('#')[0]
-    assert(!Object.hasOwnProperty.call(props, name), 'ambiguous-property')
-    props[name] = [p.type, p.value]
-  }
+  const props = properties(root.componentProperties)
   return { rows, overrides, props }
 }
 function color(paint) {
@@ -154,19 +251,26 @@ function visible(n, op) {
 async function link(n, op) {
   if (op.kind === 'swap') return (await n.getMainComponentAsync())?.id ?? null
   if (op.kind === 'style') return n[op.field] || null
-  if (op.kind === 'paint') return n[op.field][op.index]?.boundVariables?.color?.id ?? null
-  return n.boundVariables?.[op.field]?.id ?? null
+  const alias = op.kind === 'paint' ? n[op.field][op.index]?.boundVariables?.color : n.boundVariables?.[op.field]
+  assert(alias == null || id(alias.id), 'unknown-binding')
+  return alias?.id ?? null
 }
+const variableModes = variable => [variable.variableCollectionId, variable.resolvedType, variable.valuesByMode]
 // null означает утрату ресурса с известным ID. Если Figma запретила чтение,
 // нельзя считать его утраченным и перезаписывать связь на основании цвета.
-async function sourceState(n, kind, current, toId) {
+async function sourceState(n, kind, current, toId, field) {
   if (!current || current === toId || kind === 'swap') return null
   try {
-    if (kind === 'style') return (await figma.getStyleByIdAsync(current)) ? 'present' : 'missing'
+    if (kind === 'style') {
+      const style = await figma.getStyleByIdAsync(current)
+      if (!style) return 'missing'
+      assert(style.type === styles[field][0], 'source-style')
+      return { links: styleLinks(style, field, true) }
+    }
     const variable = await figma.variables.getVariableByIdAsync(current)
     if (!variable) return 'missing'
     const value = variable.resolveForConsumer(n)?.value
-    if (value != null) return ['present', value]
+    if (value != null) return ['present', value, variableModes(variable)]
   } catch { /* Не возвращать сообщения API с данными файла. */ }
   fail('source-unavailable')
 }
@@ -177,13 +281,14 @@ async function inspect(op, page) {
   context(n, page)
   const hyperlink = await checkText(n)
   const { kind, field, index, toId } = op
-  let target, candidate, original
+  let target, candidate, original, schema, destinationLinks
   if (kind === 'swap') {
     assert(n.type === 'INSTANCE', 'instance')
     target = await figma.getNodeByIdAsync(toId)
     assert(target && target.type === 'COMPONENT' && !target.removed, 'component')
     original = await model(n)
     candidate = await model(target)
+    schema = checkProperties(original.props, target, await n.getMainComponentAsync())
     // Изменённую подпись переносим только при явном override и совпадении структуры.
     const edited = new Set(original.overrides.filter(([, keys]) => keys.includes('characters')).map(([path]) => path))
     const comparable = candidate.rows.map((row, index) => edited.has(row.path) && 'text' in row
@@ -200,13 +305,16 @@ async function inspect(op, page) {
     }
     candidate = key ? target[key] : pick(target, textKeys)
     original = visible(n, op)
-    assert(same(original, candidate), 'different-style')
+    assert(same(original, candidate, true), 'different-style')
+    destinationLinks = styleLinks(target, field, true)
+    preserve(styleLinks(n, field), destinationLinks)
   } else {
     assert(kind === 'paint' || kind === 'field', 'kind')
     target = await figma.variables.getVariableByIdAsync(toId)
     assert(target, 'variable')
     const resolved = target.resolveForConsumer(n)
     candidate = resolved.value
+    schema = variableModes(target)
     original = visible(n, op)
     if (kind === 'paint') {
       assert(['fills', 'strokes'].includes(field) && Number.isInteger(index) && index >= 0, 'paint-field')
@@ -232,15 +340,18 @@ async function inspect(op, page) {
   assert(target.id === toId, 'target')
   const current = await link(n, op)
   assert(current === op.fromId || current === toId, 'stale-source')
-  const source = await sourceState(n, kind, current, toId)
+  const source = await sourceState(n, kind, current, toId, field)
+  if (source?.links) preserve(source.links, destinationLinks)
   const frame = geometry(n)
-  const identity = [n.type, n.name, n.parent?.id, n.resolvedVariableModes, n.type === 'TEXT' ? n.characters : null, hyperlink]
-  return { n, target, original, frame, hyperlink, done: current === toId,
-    token: fingerprint([op, identity, frame, original, current, source, target.name, candidate]) }
+  const bindings = links(n)
+  const identity = [n.type, n.name, n.parent?.id, modes(n), bindings, n.type === 'TEXT' ? n.characters : null, hyperlink]
+  return { n, target, original, frame, hyperlink, bindings, done: current === toId,
+    token: fingerprint([op, identity, frame, original, current, source, target.name, candidate, schema, destinationLinks]) }
 }
 async function change(op, item) {
   const { n, target, original, frame } = item
   const { field, index, kind } = op
+  const before = links(n, op), previousModes = modes(n)
   if (kind === 'style') {
     await n[setter(field)](target.id)
   } else if (kind === 'paint') {
@@ -253,17 +364,64 @@ async function change(op, item) {
   assert(same(frame, geometry(n)), 'geometry-changed')
   if (n.type === 'TEXT') assert(same(item.hyperlink, await checkText(n)), 'hyperlink-changed')
   const after = kind === 'swap' ? await model(n) : visible(n, op)
-  assert(same(original, after), 'appearance-or-overrides-changed')
+  assert(same(original, after, kind !== 'swap'), 'appearance-or-overrides-changed')
+  preserve(before, links(n, op))
+  const currentModes = modes(n)
+  assert(same(previousModes[0], currentModes[0]), 'modes-changed')
+  preserve(previousModes[1], currentModes[1])
+}
+// При apply сначала проверяем все рискованные операции на временных копиях.
+// После удаления последней копии повторно сверяем план, пока оригиналы ещё не тронуты.
+async function probe(group, items) {
+  const first = items[group[0]], original = first.n
+  assert(typeof original.clone === 'function', 'probe-unavailable')
+  const copy = original.clone()
+  assert(copy && id(copy.id) && copy.id !== original.id, 'probe-unavailable')
+  const copyId = copy.id
+  try {
+    assert(same(links(copy), first.bindings) && same(modes(copy), modes(original)), 'probe-context')
+    if (plan[group[0]].kind === 'swap') assert(same(await model(copy), first.original), 'probe-context')
+    for (const i of group) {
+      active = i
+      assert(await link(copy, plan[i]) === plan[i].fromId, 'probe-context')
+      await change(plan[i], { ...items[i], n: copy, frame: geometry(copy) })
+    }
+    for (const i of group) assert(await link(copy, plan[i]) === plan[i].toId, 'binding-lost')
+  } finally {
+    try {
+      if (!copy.removed) copy.remove()
+    } catch {
+      result.probeNodeId = copyId
+      fail('probe-cleanup')
+    }
+  }
+}
+function state(n, deep) {
+  return [n.id, n.name, n.type, n.locked, n.removed, n.parent?.id, n.x, n.y, n.rotation, pick(n, shapeKeys),
+    pick(n, visualKeys), links(n), modes(n), n.type === 'TEXT' ? [n.characters, runs(n)] : null,
+    n.type === 'INSTANCE' ? [n.overrides, n.componentProperties] : null, n.componentPropertyReferences,
+    deep && 'children' in n ? n.children.map(c => state(c, true)) : null]
+}
+function destination(op, item) {
+  const { n, target } = item
+  if (op.kind === 'swap') return [state(target, true), definitions(target), target.variantProperties]
+  if (op.kind === 'style') {
+    const key = styles[op.field][2]
+    return [key ? target[key] : pick(target, textKeys), target.boundVariables]
+  }
+  return [target.resolveForConsumer(n), variableModes(target)]
 }
 const plan = input.operations
 let active = -1
 try {
   assert(id(input.pageId) && Array.isArray(plan) && plan.length > 0 && plan.length <= 24, 'plan')
   assert(plan.length === 1 || !plan.some(op => op?.kind === 'swap'), 'isolated-swap')
+  assert(!figma.skipInvisibleInstanceChildren, 'incomplete-tree')
   if (apply) assert(id(input.checkpoint), 'checkpoint')
   const page = await figma.getNodeByIdAsync(input.pageId)
   assert(page && page.type === 'PAGE', 'page')
-  await figma.setCurrentPageAsync(page)
+  if (apply) await figma.setCurrentPageAsync(page)
+  else if (page.loadAsync) await page.loadAsync()
   const targets = new Set(), items = []
   for (const [i, op] of plan.entries()) {
     active = i
@@ -290,12 +448,37 @@ try {
   if (apply && result.ready.length) {
     active = -1
     assert(input.stamp === result.stamp, 'stale-plan')
+    const groups = new Map(), guards = new Map(), destinations = []
+    for (const i of result.ready) {
+      const nodeId = plan[i].nodeId
+      if (!groups.has(nodeId)) groups.set(nodeId, [])
+      groups.get(nodeId).push(i)
+      guards.set(nodeId, fingerprint(state(items[i].n, plan[i].kind === 'swap')))
+      destinations[i] = fingerprint(destination(plan[i], items[i]))
+    }
+    for (const group of groups.values()) {
+      active = group[0]
+      if (plan[active].kind === 'swap' || Object.keys(items[active].bindings).length || group.length > 1) {
+        await probe(group, items)
+      }
+    }
+    for (const [i, op] of plan.entries()) {
+      active = i
+      const current = await inspect(op, page)
+      assert(current.token === items[i].token, 'stale-plan')
+      items[i] = current
+    }
     for (const i of result.ready) {
       active = i
       const item = items[i]
       assert(await link(item.n, plan[i]) === plan[i].fromId, 'source-changed')
+      context(item.n, page)
+      const deep = plan[i].kind === 'swap'
+      assert(!figma.skipInvisibleInstanceChildren && fingerprint(state(item.n, deep)) === guards.get(item.n.id)
+        && fingerprint(destination(plan[i], item)) === destinations[i], 'stale-plan')
       if (!result.mutatedNodeIds.includes(item.n.id)) result.mutatedNodeIds.push(item.n.id)
       await change(plan[i], item)
+      guards.set(item.n.id, fingerprint(state(item.n, deep)))
     }
     // Другая операция на том же узле могла снять предыдущую связь.
     for (const [i, op] of plan.entries()) {
@@ -306,6 +489,6 @@ try {
   result.ok = true
 } catch (error) {
   result.errors.push({ index: active, code: error.bindingError || 'unavailable' })
-  result.needsReview = result.mutatedNodeIds.length > 0
+  result.needsReview = result.mutatedNodeIds.length > 0 || !!result.probeNodeId
 }
 return result

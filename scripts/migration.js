@@ -10,7 +10,7 @@ function canonical(v) {
   if (v !== undefined && v === figma.mixed) return ['mixed']
   if (Array.isArray(v)) return v.map(canonical)
   if (!v || typeof v !== 'object') return v
-  const result = {}
+  const result = Object.create(null)
   for (const k of Object.keys(v).sort()) result[k] = canonical(v[k])
   return result
 }
@@ -34,45 +34,62 @@ const appearance = ('width height opacity visible blendMode fills strokes effect
   'clipsContent layoutMode layoutWrap paddingLeft paddingRight paddingTop paddingBottom itemSpacing ' +
   'primaryAxisAlignItems counterAxisAlignItems counterAxisSpacing minWidth maxWidth minHeight maxHeight ' +
   'vectorPaths strokeCap strokeJoin isMask textAutoResize textAlignHorizontal textAlignVertical ' +
-  'boundVariables fillStyleId strokeStyleId gridStyleId effectStyleId textStyleId').split(' ')
-const runFields = ['fontName', 'fontSize', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration',
-  'hyperlink', 'fills', 'textStyleId', 'fillStyleId']
+  'boundVariables fillStyleId strokeStyleId gridStyleId effectStyleId textStyleId layoutGrids').split(' ')
+const runFields = ['fontName', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration',
+  'hyperlink', 'fills', 'textStyleId', 'fillStyleId', 'boundVariables']
 const fonts = new Set()
-async function tree(root) {
-  const rows = [], ids = []
-  async function visit(n, path) {
+// Снимаем дерево синхронно. Экспорт PNG и чтение мастеров могут вернуть управление редактору.
+function snapshot(root) {
+  const rows = [], ids = [], modes = [], nested = []
+  function visit(n, path) {
     check(rows.length < 180, 'large-frame')
     check(!n.removed && !n.locked && !n.reactions?.length, 'locked-or-prototype')
     if (path) check(!['COMPONENT', 'COMPONENT_SET', 'WIDGET', 'TEXT_PATH'].includes(n.type), 'nested-asset')
     const shape = pick(n, appearance)
     const row = { path, shape }
+    modes.push([path, n.explicitVariableModes ?? {}, n.resolvedVariableModes ?? {}])
     if (path) row.layer = [n.type, n.name, pick(n, position)]
     if (n.type === 'TEXT') {
       check(!n.hasMissingFont, 'missing-font')
       row.text = n.characters
-      row.runs = n.characters.length ? n.getStyledTextSegments(runFields) : [{ fontName: n.fontName }]
+      row.runs = n.characters.length ? n.getStyledTextSegments(runFields) : [pick(n, runFields)]
       for (const run of row.runs) {
         check(!run.hyperlink, 'text-link')
-        const f = run.fontName
-        check(f?.family && f.style, 'missing-font')
-        const key = JSON.stringify([f.family, f.style])
-        if (!fonts.has(key)) {
-          try { await figma.loadFontAsync(f) } catch { check(false, 'missing-font') }
-          fonts.add(key)
-        }
+        check(run.fontName?.family && run.fontName.style, 'missing-font')
       }
     }
     if (n.type === 'INSTANCE' && path) {
-      const master = await n.getMainComponentAsync()
-      check(master, 'nested-master')
-      row.master = master.id
+      nested.push(n)
+      row.props = n.componentProperties
     }
     rows.push(row)
     ids.push(n.id)
-    for (const [i, child] of children(n).entries()) await visit(child, path + '/' + i)
+    for (const [i, child] of children(n).entries()) visit(child, path + '/' + i)
   }
-  await visit(root, '')
-  return { rows, ids }
+  visit(root, '')
+  return { data: canonical({ rows, ids, modes, name: root.name }), nested }
+}
+async function tree(root) {
+  const { data, nested } = snapshot(root)
+  for (const row of data.rows) for (const run of row.runs || []) {
+    const f = run.fontName
+    const key = JSON.stringify([f.family, f.style])
+    if (!fonts.has(key)) {
+      try { await figma.loadFontAsync(f) } catch { check(false, 'missing-font') }
+      fonts.add(key)
+    }
+  }
+  const masters = []
+  for (const node of nested) {
+    const master = await node.getMainComponentAsync()
+    check(master && !master.removed, 'nested-master')
+    masters.push(master.id)
+  }
+  return { ...data, masters }
+}
+function unchanged(root, previous) {
+  const { rows, ids, modes, name } = previous
+  check(same(snapshot(root).data, { rows, ids, modes, name }), 'changed-during-probe')
 }
 function incoming(page, ids) {
   function pointsTo(v) {
@@ -127,7 +144,7 @@ function place(node, parent, index, original) {
 }
 const archiveSuffix = id => ' · ' + sourceId + ' → ' + id
 const archiveName = id => 'Архив дизайн-системы' + archiveSuffix(id)
-let page, source, parent, instance, archive, old, geometry, image, screen, screenImage, moved = false
+let page, source, src, parent, instance, archive, old, geometry, image, screen, screenImage, moved = false
 const created = new Set(), touched = new Set()
 function collect(node) {
   created.add(node.id)
@@ -139,7 +156,8 @@ try {
   check(!figma.skipInvisibleInstanceChildren, 'incomplete-tree')
   page = await figma.getNodeByIdAsync(pageId)
   check(page && page.type === 'PAGE', 'page')
-  await figma.setCurrentPageAsync(page)
+  if (apply) await figma.setCurrentPageAsync(page)
+  else if (page.loadAsync) await page.loadAsync()
   source = await figma.getNodeByIdAsync(sourceId)
   const master = await figma.getNodeByIdAsync(componentId)
   check(source && source.type === 'FRAME' && !source.removed && !source.rotation && !source.isMask, 'source-frame')
@@ -155,6 +173,9 @@ try {
       parent.children.length === 1 && (input.archiveId === undefined
         ? parent.name === archiveName(prior.id)
         : input.archiveId === parent.id && parent.name.endsWith(archiveSuffix(prior.id))), 'archive-mismatch')
+    // Вычисленные режимы в архиве могут наследоваться уже от другого родителя.
+    const explicit = node => snapshot(node).data.modes.map(([path, values]) => [path, values])
+    check(same(explicit(source), explicit(prior)), 'modes-changed')
     out.instanceId = prior.id
     out.archiveId = parent.id
     out.parentId = prior.parent?.id
@@ -167,8 +188,10 @@ try {
   out.parentId = parent.id
   out.index = parent.children.findIndex(c => c.id === sourceId)
   check(out.index >= 0, 'parent-index')
-  const src = await tree(source), candidate = await tree(master)
-  check(same(src.rows, candidate.rows), 'different-content')
+  src = await tree(source)
+  const candidate = await tree(master)
+  check(same(src.modes, candidate.modes), 'different-modes')
+  check(same(src.rows, candidate.rows) && same(src.masters, candidate.masters), 'different-content')
   incoming(page, new Set(src.ids))
   old = pick(source, position)
   out.original = old
@@ -179,13 +202,22 @@ try {
   screenImage = screen.id === source.id ? image : await png(screen)
   const limit = page.children.reduce((x, n) => Math.max(x, n.x + n.width), 0) + 160
   check(limit + source.width < 1000000, 'archive-bounds')
-  out.stamp = stamp([pageId, sourceId, componentId, parent.id, out.index, source.name, src, candidate, geometry,
-    source.resolvedVariableModes, master.resolvedVariableModes, stamp(image), stamp(screenImage)])
+  out.stamp = stamp([pageId, sourceId, componentId, parent.id, out.index, src, candidate, geometry,
+    stamp(image), stamp(screenImage)])
+  // Повторно читаем вложенные мастера перед последней синхронной проверкой.
+  if (src.masters.length) check(same(src.masters, (await tree(source)).masters), 'changed-during-probe')
+  if (candidate.masters.length) check(same(candidate.masters, (await tree(master)).masters), 'changed-during-probe')
+  ensurePath(source, page)
+  check(!figma.skipInvisibleInstanceChildren && !source.detachedInfo && parent.layoutMode !== 'GRID', 'changed-during-probe')
+  check(same(geometry, bounds(source)) && source.parent?.id === parent.id &&
+    parent.children[out.index]?.id === source.id, 'changed-during-probe')
+  unchanged(source, src)
+  unchanged(master, candidate)
+  incoming(page, new Set(src.ids))
   out.ready = true
   if (!apply) { out.ok = true; return out }
   check(valid(input.checkpoint), 'checkpoint')
   check(input.stamp === out.stamp, 'stale-plan')
-  check(same(geometry, bounds(source)) && source.parent?.id === parent.id, 'changed-during-probe')
   archive = figma.createFrame()
   created.add(archive.id)
   touched.add(page.id)
@@ -209,10 +241,17 @@ try {
   place(instance, parent, out.index, old)
   check((await instance.getMainComponentAsync())?.id === componentId, 'missing-master')
   check(same(geometry, bounds(instance)), 'geometry-changed')
-  check(same(src.rows, (await tree(instance)).rows), 'content-changed')
+  const installed = await tree(instance)
+  check(same(src.modes, installed.modes), 'modes-changed')
+  check(same(src.rows, installed.rows) && same(src.masters, installed.masters), 'content-changed')
   check(equalBytes(image, await png(instance)), 'png-changed')
   if (screen.id !== source.id) check(equalBytes(screenImage, await png(screen)), 'screen-changed')
+  check((await instance.getMainComponentAsync())?.id === componentId, 'missing-master')
   check(source.parent?.id === archive.id && instance.parent?.id === parent.id, 'parent-changed')
+  check(same(geometry, bounds(instance)), 'geometry-changed')
+  unchanged(instance, installed)
+  unchanged(master, candidate)
+  incoming(page, new Set(src.ids))
   archive.locked = true
   out.ready = false
   out.ok = true
@@ -231,6 +270,7 @@ try {
       check(source.parent?.id === parent.id && same(geometry, bounds(source)), 'rollback-geometry')
       check(equalBytes(image, await png(source)), 'rollback-png')
       if (screen.id !== source.id) check(equalBytes(screenImage, await png(screen)), 'rollback-screen')
+      unchanged(source, src)
       out.rolledBack = true
       out.instanceId = out.archiveId = null
     } catch (error) {

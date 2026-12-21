@@ -19,7 +19,8 @@ function fixture() {
   }
   const text = { ...base, ...textAttrs, id: '1:3', parent: card, type: 'TEXT', textStyleId: '',
     characters: 'Пример названия', getStyledTextSegments() { return [{}] } }
-  const master = { ...base, parent: page, id: '1:4', type: 'COMPONENT', children: [] }
+  const master = { ...base, parent: page, id: '1:4', type: 'COMPONENT', children: [],
+    componentPropertyDefinitions: { 'Label#1:8': { type: 'TEXT', defaultValue: text.characters } } }
   const instance = { ...base, parent: page, id: '1:5', type: 'INSTANCE', overrides: [],
     componentProperties: { 'Label#1:1': { type: 'TEXT', value: text.characters } },
     master: 'old', children: [], async getMainComponentAsync() { return this.master && { id: this.master } },
@@ -31,10 +32,27 @@ function fixture() {
     { id: 'E', type: 'EFFECT', effects: [] }, { id: 'G', type: 'GRID', layoutGrids: [] }]
   for (const node of [card, text]) {
     for (const name of ['fill', 'stroke', 'text', 'effect', 'grid']) {
-      node['set' + name[0].toUpperCase() + name.slice(1) + 'StyleIdAsync'] = async v => {
-        node[name + 'StyleId'] = v
+      node['set' + name[0].toUpperCase() + name.slice(1) + 'StyleIdAsync'] = async function (v) {
+        this[name + 'StyleId'] = v
       }
     }
+  }
+  const probes = []
+  for (const node of [card, text, instance]) node.clone = function () {
+    function duplicate(n, parent) {
+      const copy = { parent, id: 'copy-' + n.id }
+      for (const [key, value] of Object.entries(n)) {
+        if (['id', 'parent', 'children'].includes(key)) continue
+        copy[key] = typeof value === 'function' ? value : structuredClone(value)
+      }
+      if (n.children) copy.children = n.children.map(c => duplicate(c, copy))
+      if (copy.overrides) for (const o of copy.overrides) o.id = 'copy-' + o.id
+      return copy
+    }
+    const copy = duplicate(this, page)
+    copy.remove = function () { this.removed = true }
+    probes.push(copy)
+    return copy
   }
   const float = (id, value) => ({ id, resolveForConsumer: () => ({ resolvedType: 'FLOAT', value }) })
   const vars = [float('r', 12), float('w', 120), { id: 'c', resolveForConsumer: n => ({
@@ -55,7 +73,7 @@ function fixture() {
     assert.equal(dry.ok, true, JSON.stringify(dry))
     return run(operations, { apply: true, checkpoint: 'copy', stamp: dry.stamp })
   }
-  return { page, card, text, master, instance, styles, figma, run, apply }
+  return { page, card, text, master, instance, styles, figma, run, apply, probes }
 }
 const op = (kind, field, toId, extra) => ({ nodeId: '1:2', fromId: null, kind, field, toId, ...extra })
 const radius = op('field', 'topLeftRadius', 'r')
@@ -213,10 +231,12 @@ test('Мастер меняется отдельно. Потеря текста 
   assert.equal((await run([swap, paint])).errors[0].code, 'isolated-swap')
   assert.equal((await apply([swap])).ok, true)
   instance.master = 'old'
-  instance.swapComponent = target => { instance.master = target.id; instance.children[0].characters = 'other' }
+  instance.swapComponent = function (target) { this.master = target.id; this.children[0].characters = 'other' }
   const result = await apply([swap])
   assert.equal(result.ok, false)
   assert.equal(result.errors[0].code, 'appearance-or-overrides-changed')
+  assert.equal(instance.master, 'old')
+  assert.deepEqual(result.mutatedNodeIds, [])
   assert(!JSON.stringify(result).includes('Пример названия'))
 })
 test('Несовпадение вложенного мастера и неподтверждённые overrides требуют ручной карты замены', async () => {
@@ -243,7 +263,7 @@ test('Различающийся текст допустим только при
   instance.overrides = [{ id: instance.children[0].id, overriddenFields: ['characters'] }]
   assert.equal((await apply([swap])).ok, true)
   instance.master = 'old'
-  instance.swapComponent = target => { instance.master = target.id; instance.overrides = [] }
+  instance.swapComponent = function (target) { this.master = target.id; this.overrides = [] }
   assert.equal((await apply([swap])).errors[0].code, 'appearance-or-overrides-changed')
 })
 test('Переопределение подписи не разрешает менять длинную ссылку при замене мастера', async () => {
@@ -265,9 +285,169 @@ test('Переопределение подписи не разрешает ме
   label.hyperlink.value = url
   assert.equal((await apply([swap])).ok, true)
   instance.master = 'old'
-  instance.swapComponent = target => { instance.master = target.id; child.hyperlink = null }
+  instance.swapComponent = function (target) { this.master = target.id; this.children[0].hyperlink = null }
   const result = await apply([swap])
   assert.equal(result.errors[0].code, 'appearance-or-overrides-changed')
-  assert.equal(result.needsReview, true)
+  assert.equal(result.needsReview, false)
+  assert.equal(instance.master, 'old')
+  assert.equal(child.hyperlink.value, url)
   assert(!JSON.stringify([blocked, result]).includes('https://example.com'))
+})
+
+const strokeStyle = op('style', 'strokeStyleId', 'P')
+const boundFill = id => ({ ...fill, boundVariables: { color: { type: 'VARIABLE_ALIAS', id } } })
+test('Одинаковая обводка без токена, с чужим токеном или токеном на соседней краске запрещена', async () => {
+  for (const paints of [[fill], [boundFill('other')], [fill, boundFill('c')]]) {
+    const { run, card, styles, probes } = fixture()
+    card.strokes = [boundFill('c'), ...paints.slice(1).map(() => fill)]
+    styles[1].paints = paints
+    const report = await run([strokeStyle])
+    assert.equal(report.errors[0].code, 'binding-loss')
+    assert.equal(card.strokeStyleId, '')
+    assert.equal(card.strokes[0].boundVariables.color.id, 'c')
+    assert.deepEqual(probes, [])
+  }
+})
+test('Токен может быть виден только на исходном стиле. Замена разрешена при сохранении точного пути', async () => {
+  const { run, apply, styles, card } = fixture()
+  styles.push({ id: 'old', type: 'PAINT', paints: [boundFill('c')] })
+  card.strokeStyleId = 'old'
+  const plan = [{ ...strokeStyle, fromId: 'old' }]
+  assert.equal((await run(plan)).errors[0].code, 'binding-loss')
+  styles[1].paints = [boundFill('c')]
+  assert.equal((await apply(plan)).ok, true)
+  assert.equal(card.strokeStyleId, 'P')
+})
+test('Текстовые ссылки учитываются по полям и диапазонам, в том числе при равном начертании', async () => {
+  const { text, styles, run, apply } = fixture()
+  const aliases = { fontWeight: { id: 'a' }, fontSize: { id: 'b' }, fontFamily: { id: 'c' } }
+  text.boundVariables = Object.fromEntries(Object.entries(aliases).map(([k, v]) => [k, [v]]))
+  text.getStyledTextSegments = fields => fields.includes('boundVariables')
+    ? [{ start: 0, end: 15, boundVariables: aliases }] : [{}]
+  styles[0].boundVariables = { ...aliases, fontWeight: aliases.fontSize, fontSize: aliases.fontWeight }
+  assert.equal((await run([textStyle])).errors[0].code, 'binding-loss')
+  styles[0].boundVariables = aliases
+  assert.equal((await apply([textStyle])).ok, true)
+  text.textStyleId = ''
+  text.getStyledTextSegments = fields => fields.includes('boundVariables')
+    ? [{ start: 0, end: 5, boundVariables: aliases }, { start: 5, end: 15, boundVariables: { fontSize: { id: 'd' } } }]
+    : [{}]
+  assert.equal((await run([textStyle])).errors[0].code, 'mixed')
+})
+test('Потеря соседнего поля, ссылки или стиля выявляется на копии до записи', async () => {
+  for (const kind of ['field', 'paint', 'style']) {
+    const { card, apply, probes, styles, figma } = fixture()
+    card.boundVariables = { paddingLeft: { id: 'spacing' } }
+    card.strokes = [boundFill('c')]
+    styles[1].paints = [boundFill('c')]
+    let operation
+    if (kind === 'field') {
+      operation = radius
+      card.setBoundVariable = function (k, v) { this.boundVariables = { [k]: { id: v.id } } }
+    } else if (kind === 'paint') {
+      operation = paint
+      card.fills[0] = boundFill('sibling')
+      const clone = card.clone
+      card.clone = function () {
+        const copy = clone.call(this)
+        const set = figma.variables.setBoundVariableForPaint
+        figma.variables.setBoundVariableForPaint = (...args) => {
+          delete copy.fills[0].boundVariables
+          return set(...args)
+        }
+        return copy
+      }
+    } else {
+      operation = strokeStyle
+      card.setStrokeStyleIdAsync = async function (v) { this.strokeStyleId = v; this.strokes = [fill] }
+    }
+    const report = await apply([operation])
+    assert.equal(report.errors[0].code, 'binding-loss')
+    assert.equal(probes.length, 1)
+    assert.equal(probes[0].removed, true)
+    assert.equal(report.needsReview, false)
+    assert.deepEqual(report.mutatedNodeIds, [])
+    assert.equal(card.strokeStyleId, '')
+    assert.deepEqual(card.boundVariables, { paddingLeft: { id: 'spacing' } })
+    assert.equal(card.strokes[0].boundVariables.color.id, 'c')
+  }
+})
+test('При смене мастера совпадающие пиксели не разрешают потерять стиль, переменную или режим ребёнка', async () => {
+  for (const attrs of [
+    { textStyleId: 'old' }, { fills: [boundFill('c')] }, { explicitVariableModes: { theme: 'Light' } },
+    { resolvedVariableModes: { theme: 'Dark' } }
+  ]) {
+    const { instance, master, probes, run } = fixture()
+    if (attrs.fills) master.children[0].fills = [fill]
+    Object.assign(instance.children[0], attrs)
+    const report = await run([swap])
+    assert.equal(report.errors[0].code, 'different-structure')
+    assert.deepEqual(probes, [])
+    assert.equal(instance.master, 'old')
+  }
+})
+test('Нет Label, неверный тип, неоднозначное имя или неподходящий вариант блокируются без клонирования', async () => {
+  for (const [defs, expected] of [
+    [{}, 'property-schema'],
+    [{ Label: { type: 'BOOLEAN', defaultValue: false } }, 'property-schema'],
+    [{ Label: { type: 'TEXT', defaultValue: false } }, 'property-value'],
+    [{ 'Label#1:2': {}, 'Label#1:3': {} }, 'ambiguous-property']
+  ]) {
+    const { master, instance, probes, run } = fixture()
+    master.componentPropertyDefinitions = defs
+    assert.equal((await run([swap])).errors[0].code, expected)
+    assert.equal(instance.master, 'old')
+    assert.deepEqual(probes, [])
+  }
+  const { master, instance, run, apply } = fixture()
+  instance.componentProperties = { State: { type: 'VARIANT', value: 'Hover' } }
+  master.parent = { type: 'COMPONENT_SET', id: 'set', componentPropertyDefinitions: {
+    State: { type: 'VARIANT', defaultValue: 'Default', variantOptions: ['Default', 'Hover'] }
+  } }
+  master.variantProperties = { State: 'Default' }
+  assert.equal((await run([swap])).errors[0].code, 'property-variant')
+  master.variantProperties = { State: 'Hover' }
+  assert.equal((await apply([swap])).ok, true)
+})
+test('Проба без записи не создаёт узлы. Потеря свойства на клоне сохраняет живой экземпляр', async () => {
+  const { run, apply, instance, probes, figma } = fixture()
+  let pageChanges = 0
+  figma.setCurrentPageAsync = async () => { pageChanges++ }
+  instance.swapComponent = function (target) { this.master = target.id; this.componentProperties = {} }
+  assert.equal((await run([swap])).ok, true)
+  assert.equal(pageChanges, 0)
+  assert.equal(probes.length, 0)
+  const report = await apply([swap])
+  assert.equal(report.errors[0].code, 'appearance-or-overrides-changed')
+  assert.deepEqual(report.mutatedNodeIds, [])
+  assert.equal(probes.length, 1)
+  assert.equal(probes[0].removed, true)
+  assert.equal(instance.master, 'old')
+  assert.ok(instance.componentProperties['Label#1:1'])
+})
+test('Изменившийся во время пробы оригинал и ошибка удаления копии останавливают swap', async () => {
+  for (const cleanupError of [false, true]) {
+    const { apply, instance, probes } = fixture()
+    instance.swapComponent = function (target) {
+      this.master = target.id
+      if (cleanupError) this.remove = () => { throw Error('denied') }
+      else instance.componentProperties['Label#1:1'].value = 'Правка'
+    }
+    const result = await apply([swap])
+    assert.equal(result.errors[0].code, cleanupError ? 'probe-cleanup' : 'stale-plan')
+    assert.equal(result.needsReview, cleanupError)
+    assert.equal(instance.master, 'old')
+    assert.equal(result.probeNodeId, cleanupError ? probes[0].id : undefined)
+    assert.deepEqual(result.mutatedNodeIds, [])
+  }
+})
+test('Правка токена в другой теме между пробой и записью требует нового плана', async () => {
+  const { figma, card, run } = fixture()
+  const token = await figma.variables.getVariableByIdAsync('r')
+  token.valuesByMode = { Light: 12, Dark: 14 }
+  const trial = await run([radius])
+  token.valuesByMode.Dark = 16
+  const result = await run([radius], { apply: true, checkpoint: 'v', stamp: trial.stamp })
+  assert.equal(result.errors[0].code, 'stale-plan')
+  assert.equal(card.boundVariables, undefined)
 })
