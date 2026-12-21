@@ -22,6 +22,7 @@ const input = JSON.parse('{"kind":"pages"}')
 | Задача | Исполнитель |
 |---|---|
 | Прочитать сведения | [inventory](../scripts/inventory.js), затем [локальный анализ](../scripts/analyze.mjs) |
+| Проверить или импортировать известный опубликованный ресурс | [recovery](../scripts/recovery.js), [порядок восстановления](recovery.md) |
 | Создать коллекцию, переменную или стиль | [foundations](../scripts/foundations.js) |
 | Собрать мастер из фреймов | [components](../scripts/components.js) |
 | Перенести ссылки, заменить мастер экземпляра | [bindings](../scripts/bindings.js) |
