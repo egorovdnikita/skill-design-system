@@ -1,7 +1,7 @@
 // Одна таблица на странице. Состояние хранит вызывающая сторона, только в своём журнале.
 const apply = input.apply === true
 const result = { ok: false, apply, action: null, frameId: null, rows: 0, modes: 0, stamp: null,
-  guard: null, createdNodeIds: [], mutatedNodeIds: [], errors: [] }
+  guard: null, rowMap: [], createdNodeIds: [], mutatedNodeIds: [], errors: [] }
 const stop = code => { throw Object.assign(new Error(code), { docError: code }) }
 const check = (value, code) => { if (!value) stop(code) }
 const id = value => typeof value === 'string' && value.trim() && value.length <= 512
@@ -132,6 +132,17 @@ try {
   const selected = new Set(variableIds)
   const ids = coll.variableIds.filter(key => selected.has(key))
   check(ids.length === variableIds.length, 'wrong-collection')
+  // Позиция в коллекции может меняться. В существующей карточке сохраняем порядок строк.
+  if (input.rowMap !== undefined) {
+    const map = input.rowMap
+    check(frameId && Array.isArray(map) && map.length && map.length <= 24 &&
+      map.every(pair => id(pair?.variableId) && id(pair.rowId)) &&
+      new Set(map.map(p => p.variableId)).size === map.length &&
+      new Set(map.map(p => p.rowId)).size === map.length, 'row-map')
+    const known = map.map(p => p.variableId)
+    check(known.every(key => selected.has(key)), 'row-removal')
+    ids.splice(0, ids.length, ...known, ...ids.filter(key => !known.includes(key)))
+  }
   const all = [{ path: 'Переменная', type: 'Тип', scope: 'Область применения', variable: null }]
   for (const key of ids) {
     const v = await figma.variables.getVariableByIdAsync(key)
@@ -145,12 +156,13 @@ try {
   result.rows = ids.length
   result.modes = coll.modes.length
   const title = label(coll.name)
-  const first = coll.variableIds.indexOf(ids[0]) + 1
-  const last = coll.variableIds.indexOf(ids[ids.length - 1]) + 1
+  const positions = ids.map(key => coll.variableIds.indexOf(key) + 1)
+  const first = Math.min(...positions)
+  const last = Math.max(...positions)
   const name = 'Переменные / ' + title + (coll.variableIds.length > 24 ? ' / ' + first + '–' + last : '')
   const subtitle = 'Переменных ' + ids.length + ' из ' + coll.variableIds.length +
     '      ·      Режимы    ' + coll.modes.map(m => label(m.name)).join(' / ')
-  const plan = [pageId, collectionId, ids, name, subtitle, all.map(r => [r.path, r.type, r.scope, r.variable?.id])]
+  const plan = [pageId, collectionId, ids, input.rowMap, name, subtitle, all.map(r => [r.path, r.type, r.scope, r.variable?.id])]
   const matches = page.children.filter(n => n.name === name || (n.type === 'WIDGET' && n.name === title))
   let root = frameId ? await figma.getNodeByIdAsync(frameId) : matches[0]
   check(!frameId || (root && root.id === frameId && root.parent?.id === page.id), 'frame-id')
@@ -161,7 +173,13 @@ try {
   if (root) {
     const { head, rows } = structure(root)
     result.frameId = root.id
-    guard = fingerprint([pageId, collectionId, signature(root)])
+    check(frameId, 'frame-id-required')
+    check(Array.isArray(input.rowMap), 'row-map-required')
+    const current = rows.slice(1).map((row, i) => ({ variableId: ids[i], rowId: row.id }))
+    check(current.length === input.rowMap.length && current.every((p,i) =>
+      p.rowId === input.rowMap[i].rowId && p.variableId === input.rowMap[i].variableId), 'row-map')
+    result.rowMap = current
+    guard = fingerprint([pageId, collectionId, current, signature(root)])
     check(rows.length <= all.length, 'row-removal')
     const revise = (target, field, next) => {
       if (target[field] !== next) changes.push(() => { mark(target); target[field] = next })
@@ -181,15 +199,14 @@ try {
       revise(type, 'characters', spec.type)
       revise(scope, 'characters', spec.scope)
     }
-    if (!apply && frameId && input.stamp) check(guard === input.stamp, 'manual-changes')
+    if (!apply) check(guard === input.stamp, 'manual-changes')
     if (!changes.length && !rowsToAdd.length) {
       result.action = 'unchanged'
+      check(input.stamp === guard, 'manual-changes')
       result.ok = true
-      if (input.stamp === guard) result.guard = guard
+      result.guard = guard
       return result
     }
-    check(frameId, 'frame-id-required')
-    if (!apply) check(guard === input.stamp, 'manual-changes')
   }
   const x = Math.ceil(page.children.reduce((right, n) => Math.max(right, n.x + n.width), 80)) + 96
   result.action = root ? 'update' : 'create'
@@ -212,7 +229,7 @@ try {
     cell(head, 'Режимы', subtitle, 864, 13, false, 0xb7c2d9)
     for (const [i, spec] of all.entries()) appendRow(root, spec, i)
   } else {
-    check(guard === fingerprint([pageId, collectionId, signature(root)]), 'manual-changes')
+    check(guard === fingerprint([pageId, collectionId, result.rowMap, signature(root)]), 'manual-changes')
     for (const change of changes) change()
     for (const i of rowsToAdd) {
       const spec = all[i]
@@ -227,10 +244,15 @@ try {
     return spec && badge && path?.characters === spec.path && type?.characters === spec.type &&
       scope?.characters === spec.scope && sample(badge) === (spec.variable?.id || null)
   }), 'verification')
-  result.guard = fingerprint([pageId, collectionId, signature(root)])
+  const saved = rows.slice(1).map((row, i) => ({ variableId: ids[i], rowId: row.id }))
+  check(result.rowMap.every((p,i) => saved[i]?.rowId === p.rowId && saved[i].variableId === p.variableId),
+    'row-map')
+  result.rowMap = saved
+  result.guard = fingerprint([pageId, collectionId, saved, signature(root)])
   result.ok = true
 } catch (err) {
   result.stamp = null
+  result.rowMap = []
   result.guard = null
   result.errors.push({ code: err?.docError || 'unavailable' })
   result.needsReview = result.createdNodeIds.length + result.mutatedNodeIds.length > 0

@@ -96,7 +96,7 @@ test('Превью только читает структуру. При созд
   assert.equal(root.children[2].children[1].characters, 'product/private-0')
   assert.equal(root.children[2].children[0].fills[0].boundVariables.color.id, 'V:1')
   assert.equal(root.children[3].children[3].characters, 'Внутренняя переменная')
-  const second = await f.run()
+  const second = await f.run({ frameId: result.frameId, rowMap: result.rowMap, stamp: result.guard })
   assert.equal(second.action, 'unchanged')
   assert.deepEqual(second.createdNodeIds, [])
   assert.deepEqual(second.mutatedNodeIds, [])
@@ -110,19 +110,19 @@ test('Обновляет только изменённые поля по ID и �
   const first = root.children[2].children[1]
   f.vars[0].name = 'surface/accent'
   assert.equal((await f.run()).errors[0].code, 'frame-id-required')
-  assert.equal((await f.run({ frameId: root.id })).errors[0].code, 'manual-changes')
-  const update = await f.apply({ frameId: root.id, stamp: card.guard })
+  assert.equal((await f.run({ frameId: root.id })).errors[0].code, 'row-map-required')
+  const update = await f.apply({ frameId: root.id, rowMap: card.rowMap, stamp: card.guard })
   assert.equal(update.action, 'update')
   assert.deepEqual(update.createdNodeIds, [])
   assert.deepEqual(update.mutatedNodeIds, [first.id])
   assert.equal(first.characters, 'surface/accent')
   const all = f.collection.variableIds
-  const expand = await f.apply({ frameId: root.id, stamp: update.guard, variableIds: all })
+  const expand = await f.apply({ frameId: root.id, rowMap: update.rowMap, stamp: update.guard, variableIds: all })
   assert.equal(expand.frameId, card.frameId)
   assert.equal(expand.createdNodeIds.length, 5)
   assert.equal(root.children.length, 5)
-  assert.equal((await f.run({ frameId: root.id, stamp: expand.guard })).errors[0].code, 'row-removal')
-  assert.equal((await f.run({ variableIds: all })).action, 'unchanged')
+  assert.equal((await f.run({ frameId: root.id, rowMap: expand.rowMap, stamp: expand.guard })).errors[0].code, 'row-removal')
+  assert.equal((await f.run({ variableIds: all, frameId: root.id, rowMap: expand.rowMap, stamp: expand.guard })).action, 'unchanged')
 })
 
 test('Не перезаписывает ручные правки до или после превью', async () => {
@@ -131,11 +131,11 @@ test('Не перезаписывает ручные правки до или п
   const root = f.nodes.get(card.frameId)
   const cell = root.children[2].children[1]
   f.vars[0].name = 'accent'
-  const next = await f.run({ frameId: root.id, stamp: card.guard })
+  const next = await f.run({ frameId: root.id, rowMap: card.rowMap, stamp: card.guard })
   cell.characters = 'личная правка'
-  const wrong = await f.run({ frameId: root.id, stamp: card.guard })
+  const wrong = await f.run({ frameId: root.id, rowMap: card.rowMap, stamp: card.guard })
   assert.equal(wrong.errors[0].code, 'manual-changes')
-  const stale = await f.run({ frameId: root.id, stamp: next.stamp, apply: true, checkpoint: 'version' })
+  const stale = await f.run({ frameId: root.id, rowMap: card.rowMap, stamp: next.stamp, apply: true, checkpoint: 'version' })
   assert.equal(stale.errors[0].code, 'stale-plan')
   assert.equal(stale.stamp, null)
   assert.equal(stale.guard, null)
@@ -165,4 +165,39 @@ test('Сбой загрузки шрифта не оставляет загот�
   assert.equal(result.ok, false)
   assert.equal(f.nodes.size, 1)
   assert.doesNotMatch(JSON.stringify(result), /конфиденциальная/)
+})
+
+test('Порядок коллекции меняется, но ID строки остаётся у того же токена даже после переименования', async () => {
+  const f = fixture()
+  const { frameId, guard: stamp, rowMap } = await f.apply()
+  const oldRow = f.nodes.get(rowMap[0].rowId)
+  f.collection.variableIds.reverse()
+  const same = await f.run({ frameId, stamp, rowMap })
+  assert.equal(same.action, 'unchanged')
+  assert.deepEqual(same.rowMap, rowMap)
+  f.vars[0].name = 'surface/contrast'
+  const next = await f.apply({ frameId, stamp, rowMap, variableIds: f.collection.variableIds })
+  assert.deepEqual(next.rowMap.slice(0, 2), rowMap)
+  assert.equal(next.rowMap[2].variableId, 'V:3')
+  assert.equal(oldRow.children[1].characters, 'surface/contrast')
+  assert.equal(oldRow.children[0].fills[0].boundVariables.color.id, rowMap[0].variableId)
+})
+
+test('Подмена переменной, неизвестная карта и повреждённая связь блокируют запись', async () => {
+  const f = fixture()
+  const { frameId, guard: stamp, rowMap } = await f.apply()
+  const data = { frameId, stamp, rowMap }
+  const changed = rowMap.map((pair, i) => ({ ...pair, variableId: rowMap[1-i].variableId }))
+  for (const [patch, code] of [
+    [{ variableIds: ['V:1', 'V:3'] }, 'row-removal'],
+    [{ rowMap: undefined }, 'row-map-required'],
+    [{ rowMap: [...rowMap].reverse() }, 'row-map'],
+    [{ rowMap: changed }, 'manual-changes'],
+    [{ rowMap: [rowMap[0], rowMap[0]] }, 'row-map']
+  ]) {
+    const result = await f.run({ ...data, ...patch })
+    assert.equal(result.ok, false)
+    assert.equal(result.errors[0].code, code)
+    assert.deepEqual(result.mutatedNodeIds, [])
+  }
 })
