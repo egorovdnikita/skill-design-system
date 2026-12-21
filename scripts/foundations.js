@@ -17,7 +17,7 @@ function stamp(o){
 const {kind,name,existingId}=input
 const allowed={TEXT:'Text',PAINT:'Paint',EFFECT:'Effect',GRID:'Grid'}
 const vars=figma.variables
-let current=null, before=null, next=null, perform, inProgress=false
+let current=null, before=null, next=null, perform, inProgress=false, styleProof
 function identify(items) {
   const matches=items.filter(x=>x.name.trim().toLowerCase()===name.toLowerCase())
   check(matches.length<2,'ambiguous-name')
@@ -33,6 +33,76 @@ function valueOk(type,v) {
     ['r','g','b','a'].every(k=>Number.isFinite(v[k])&&v[k]>=0&&v[k]<=1)
   if(type==='FLOAT')return Number.isFinite(v)
   return typeof v===type.toLowerCase()
+}
+function aliasId(value){
+  check(valid(value?.id)&&(value.type===undefined||value.type==='VARIABLE_ALIAS'),'unverified-style-bindings')
+  return value.id
+}
+// Сводка стиля не указывает, какой краске, стопу или свойству принадлежит ID.
+function nestedLinks(props,summary){
+  const links={}
+  function visit(value,path){
+    if(Array.isArray(value))return value.forEach((item,i)=>visit(item,path+'['+i+']'))
+    if(!value||typeof value!=='object')return
+    for(const [key,link] of Object.entries(value.boundVariables||{}))links[path+'.'+key]=aliasId(link)
+    for(const [key,child] of Object.entries(value))if(key!=='boundVariables')visit(child,path+'.'+key)
+  }
+  for(const [key,value] of Object.entries(props))visit(value,key)
+  if(summary!=null){
+    check(Array.isArray(summary),'unverified-style-bindings')
+    const counts=new Map()
+    for(const id of Object.values(links))counts.set(id,(counts.get(id)||0)+1)
+    for(const link of summary){
+      const id=aliasId(link)
+      check(counts.get(id)>0,'unverified-style-bindings')
+      counts.set(id,counts.get(id)-1)
+    }
+  }
+  return links
+}
+function protectLinks(from,to){
+  for(const [path,id] of Object.entries(from)){
+    check(valid(to[path]),'would-unbind')
+    if(to[path]!==id)check(same(input.bindingChanges?.[path],{from:id,to:to[path]}),'unreviewed-binding-change')
+  }
+}
+function textLinks(src,keys){
+  const links={},length=src.characters?.length||0
+  const range=length>0&&typeof src.getRangeBoundVariable==='function'
+  let segments
+  if(length&&!range&&typeof src.getStyledTextSegments==='function'){
+    segments=src.getStyledTextSegments(['boundVariables'])
+    let end=0
+    for(const part of segments){
+      check(part.start===end&&part.end>part.start,'text-range-coverage')
+      end=part.end
+    }
+    check(end===length,'text-range-coverage')
+  }
+  for(const key of keys){
+    const summary=src.boundVariables?.[key]
+    const ids=new Set((Array.isArray(summary)?summary:summary==null?[]:[summary]).map(aliasId))
+    check(ids.size<=1,'mixed-text-binding')
+    let id
+    if(range){
+      const link=src.getRangeBoundVariable(0,length,key)
+      check(link!==figma.mixed,'mixed-text-binding')
+      if(link!=null)id=aliasId(link)
+    }else if(segments){
+      const all=new Set(segments.map(part=>{
+        const link=part.boundVariables?.[key]
+        return link==null?undefined:aliasId(link)
+      }))
+      check(all.size===1,'mixed-text-binding')
+      id=all.values().next().value
+    }else{
+      check(!Array.isArray(summary)||!ids.size,'text-range-coverage')
+      id=ids.values().next().value
+    }
+    check(!ids.size||ids.has(id),'unverified-style-bindings')
+    if(id)links[key]=id
+  }
+  return links
 }
 try{
   check(valid(name)&&name.split('/').every(valid),'name')
@@ -63,12 +133,21 @@ try{
     check(valid(description),'description')
     identify((await vars.getLocalVariablesAsync()).filter(v=>v.variableCollectionId===collectionId))
     check(!current||current.resolvedType===type,'type-change')
-    const desired={}
+    const desired={},cache=new Map()
+    async function target(id,error){
+      if(cache.has(id))return cache.get(id)
+      check(cache.size<80,'split-alias-audit')
+      const v=await vars.getVariableByIdAsync(id)
+      check(v?.id===id&&v.resolvedType===type&&valid(v.variableCollectionId),error)
+      cache.set(id,v)
+      return v
+    }
     for(const mode of c.modes){
       const value=values[mode.name]
       if(value&&typeof value==='object'&&valid(value.alias)){
-        const v=await vars.getVariableByIdAsync(value.alias)
-        check(v&&v.id===value.alias&&v.resolvedType===type&&v.id!==current?.id,'invalid-alias')
+        check(same(Object.keys(value),['alias']),'unsupported-alias-fields')
+        const v=await target(value.alias,'invalid-alias')
+        check(v.id!==current?.id,'invalid-alias')
         desired[mode.modeId]={type:'VARIABLE_ALIAS',id:v.id}
       }else{
         check(input.layer==='literal'&&valueOk(type,value),'literal-or-alias')
@@ -85,20 +164,24 @@ try{
     const read=v=>({values:v.valuesByMode,scopes:[...v.scopes].sort(),description:v.description,syntax:v.codeSyntax||{}})
     if(current)before=read(current)
     next={values:desired,scopes:[...scopes].sort(),description,syntax:{...(before?.syntax||{}),...syntax}}
-    if(current&&!same(before.values,desired)&&Object.values(desired).some(v=>v?.type==='VARIABLE_ALIAS')){
-      // Разрешён только проверенный набор ID. Считываем конкретную цель, затем её непосредственные зависимости.
-      const seen=new Set(),active=new Set([current.id])
-      async function trace(id) {
-        check(!active.has(id),'alias-cycle')
-        if(seen.has(id))return
-        check(seen.size<80&&active.size<32,'split-alias-audit')
-        const v=await vars.getVariableByIdAsync(id)
-        check(v&&v.resolvedType===type,'missing-alias')
-        active.add(id)
-        for(const value of Object.values(v.valuesByMode))if(value?.type==='VARIABLE_ALIAS')await trace(value.id)
-        active.delete(id);seen.add(id)
+    if(!same(before?.values,desired)&&Object.values(desired).some(v=>v?.type==='VARIABLE_ALIAS')){
+      // Кэшируем чтение по ID. Достижимость зависит от уже выбранных на этом пути мод коллекций.
+      const active=new Set(),modes=new Map()
+      let traversed=0
+      async function trace(v) {
+        check(!active.has(v.id),'alias-cycle')
+        check(++traversed<=60000&&active.size<32,'split-alias-audit')
+        active.add(v.id)
+        const collection=v.variableCollectionId,known=modes.has(collection)
+        for(const [mode,value] of Object.entries(v.valuesByMode)){
+          if(value?.type!=='VARIABLE_ALIAS'||known&&modes.get(collection)!==mode)continue
+          modes.set(collection,mode)
+          await trace(await target(value.id,'missing-alias'))
+          if(!known)modes.delete(collection)
+        }
+        active.delete(v.id)
       }
-      for(const value of Object.values(desired))if(value?.type==='VARIABLE_ALIAS')await trace(value.id)
+      await trace({id:current?.id,variableCollectionId:collectionId,valuesByMode:desired})
     }
     perform=()=>{
       const v=current||created(vars.createVariable(name,c,type))
@@ -124,6 +207,9 @@ try{
       [type==='PAINT'?'paints':type==='EFFECT'?'effects':'layoutGrids']
     if(type==='TEXT'){
       check(src.type==='TEXT'&&!src.hasMissingFont&&src.fontName!==figma.mixed,'font')
+      check(src.fontWeight===undefined||Number.isFinite(src.fontWeight),'font-weight')
+      for(const k of ['leadingTrim','textWrapStyle','listSpacing','hangingPunctuation','hangingList'])
+        if(k in src||current&&k in current)mapping.push(k)
       await figma.loadFontAsync(src.fontName)
       if(current)await figma.loadFontAsync(current.fontName)
     }
@@ -137,26 +223,42 @@ try{
       }
       props[k]=value
     }
+    let sourceLinks
     if(type==='TEXT'){
       const safe=['fontFamily','fontStyle','fontSize','fontWeight','lineHeight','letterSpacing','paragraphSpacing','paragraphIndent']
+      sourceLinks=textLinks(src,safe)
+      check(Object.entries(input.bindings||{}).every(([k,id])=>safe.includes(k)&&valid(id)),'style-property')
       for(const key of safe){
-        const id=input.bindings?.[key]||src.boundVariables?.[key]?.id
+        const id=input.bindings?.[key]||sourceLinks[key]
         if(!id)continue
         const v=await vars.getVariableByIdAsync(id)
         const expected=['fontFamily','fontStyle'].includes(key)?'STRING':'FLOAT'
-        check(v?.resolvedType===expected,'style-variable')
+        check(v?.id===id&&v.resolvedType===expected,'style-variable')
         const resolved=v.resolveForConsumer(src).value
         const source=key==='fontFamily'?src.fontName.family:key==='fontStyle'?src.fontName.style:src[key]
         check(same(resolved,source)||source?.unit==='PIXELS'&&same(resolved,source.value),'style-value')
         bindings[key]=v
       }
-      check(Object.keys(input.bindings||{}).every(k=>safe.includes(k)),'style-property')
+    }else{
+      check(!input.bindings,'style-property')
+      sourceLinks=nestedLinks(props,src.boundVariables?.[type==='PAINT'?'fills':mapping[0]])
     }
-    const read=s=>({props:Object.fromEntries(mapping.map(k=>[k,s[k]])),
-      links:type==='TEXT'?Object.fromEntries(Object.entries(s.boundVariables||{}).map(([k,v])=>[k,v.id])):{}})
+    const read=s=>{
+      const props=Object.fromEntries(mapping.map(k=>[k,s[k]]))
+      const links=type==='TEXT'?Object.fromEntries(Object.entries(s.boundVariables||{}).map(([k,v])=>[k,aliasId(v)])):
+        nestedLinks(props,s.boundVariables?.[mapping[0]])
+      return {props,links}
+    }
     if(current)before=read(current)
-    next={props,links:Object.fromEntries(Object.entries(bindings).map(([k,v])=>[k,v.id]))}
-    if(current)check(Object.keys(before.links).every(k=>bindings[k]),'would-unbind')
+    next={props,links:type==='TEXT'?Object.fromEntries(Object.entries(bindings).map(([k,v])=>[k,v.id])):sourceLinks}
+    if(current)protectLinks(before.links,next.links)
+    if(type==='TEXT')protectLinks(sourceLinks,next.links)
+    for(const [path,change] of Object.entries(input.bindingChanges||{})){
+      check(valid(change?.from)&&valid(change.to)&&next.links[path]===change.to&&
+        (before?.links[path]===change.from||sourceLinks[path]===change.from||before?.links[path]===change.to),
+        'unreviewed-binding-change')
+    }
+    styleProof={sourceLinks,fontWeight:type==='TEXT'?src.fontWeight:undefined,changes:input.bindingChanges}
     perform=()=>{
       const s=current||created(figma['create'+suffix+'Style']())
       if(!current)s.name=name
@@ -166,7 +268,7 @@ try{
     }
   }else check(false,'kind')
   out.action=!current?'create':same(before,next)?'unchanged':'update'
-  out.stamp=stamp([kind,name,input.collectionId,input.pageId,input.sourceId,input.styleType,input.type,current?.id,before,next])
+  out.stamp=stamp([kind,name,input.collectionId,input.pageId,input.sourceId,input.styleType,input.type,current?.id,before,next,styleProof])
   if(out.action==='update')check(existingId===current.id&&input.reviewedConsumers===true,'review-consumers')
   if(out.apply&&out.action!=='unchanged'){
     check(valid(input.checkpoint)&&input.stamp===out.stamp,'checkpoint-or-stale')
